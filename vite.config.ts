@@ -37,11 +37,52 @@ export default defineConfig(() => {
           }
         },
       },
+      {
+        name: 'serve-usdz-binary',
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            const urlPath = (req.url || '').split('?')[0];
+            if (!/\.usdz?$/i.test(urlPath)) {
+              next();
+              return;
+            }
+            const rel = urlPath.replace(/^\/+/, '');
+            const candidates = [
+              path.resolve(__dirname, 'public', rel),
+              path.resolve(__dirname, rel),
+            ];
+            for (const candidate of candidates) {
+              if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+                res.statusCode = 200;
+                res.setHeader('Content-Type', 'model/vnd.usdz+zip');
+                res.setHeader('Access-Control-Allow-Origin', '*');
+                fs.createReadStream(candidate).pipe(res);
+                return;
+              }
+            }
+            res.statusCode = 404;
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            res.end(`USDZ asset not found: ${urlPath}`);
+          });
+        },
+        configurePreviewServer(server) {
+          server.middlewares.use((req, res, next) => {
+            const urlPath = (req.url || '').split('?')[0];
+            if (!/\.usdz?$/i.test(urlPath)) {
+              next();
+              return;
+            }
+            res.setHeader('Content-Type', 'model/vnd.usdz+zip');
+            res.setHeader('Access-Control-Allow-Origin', '*');
+            next();
+          });
+        },
+      },
     ],
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
-      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
+      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react', 'peerjs', 'qrcode'],
     },
     resolve: {
       dedupe: ['react', 'react-dom'],

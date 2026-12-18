@@ -1,7 +1,8 @@
 import { audioEngine } from '../core/audio.js';
 import {
+  drawMirrorSkeletonOnCanvas,
   getSavedHeadsetRoomCode,
-  saveHeadsetRoomCode,
+  renderPairingQrToCanvas,
   trackerLink,
 } from '../core/trackerLink.js';
 
@@ -24,11 +25,11 @@ const XR_ASSETS = {
     trackMagenta: '/assets/track_magenta.png',
   },
   usdz: {
-    squatGate: ['/assets/models/squat_gate.usdz'],
-    lungePad: ['/assets/models/lunge_pad.usdz'],
-    coin: ['/assets/models/coin.usdz', '/assets/models/coins.usdz'],
-    train: ['/assets/models/train.usdz'],
-    hurdle: ['/assets/models/hurdle.usdz'],
+    squatGate: ['/assets/squat_gate.usdz', '/assets/models/squat_gate.usdz'],
+    lungePad: ['/assets/lunge_pad.usdz', '/assets/models/lunge_pad.usdz'],
+    coin: ['/assets/coin.usdz', '/assets/coins.usdz', '/assets/models/coin.usdz', '/assets/models/coins.usdz'],
+    train: ['/assets/train.usdz', '/assets/models/train.usdz'],
+    hurdle: ['/assets/hurdle.usdz', '/assets/models/hurdle.usdz'],
   },
   audio: {
     musicGameplay: '/audio/music_gameplay.mp3',
@@ -46,7 +47,7 @@ const XR_ASSETS = {
 const USDZ_SLOT_META = [
   { key: 'squatGate', label: 'Squat Gate', defaultFile: 'squat_gate.usdz' },
   { key: 'lungePad', label: 'Lunge Pad', defaultFile: 'lunge_pad.usdz' },
-  { key: 'coin', label: 'Coins', defaultFile: 'coin.usdz / coins.usdz' },
+  { key: 'coin', label: 'Coins', defaultFile: 'coin.usdz' },
   { key: 'train', label: 'Train (4 Colors)', defaultFile: 'train.usdz' },
   { key: 'hurdle', label: 'Hurdle', defaultFile: 'hurdle.usdz' },
 ];
@@ -61,7 +62,6 @@ const MAT_WIDTH_M = DEFAULT_CORRIDOR_WIDTH_FT * FT_TO_M;
 const MAT_DEPTH_M = 0.87;
 const LANE_WIDTH_M = MAT_WIDTH_M / 3;
 const LANE_X_METERS = [-LANE_WIDTH_M, 0, LANE_WIDTH_M];
-const LANE_NORM_CENTERS = [1 / 6, 0.5, 5 / 6];
 const RUNWAY_LEN_M = 7.5;
 
 const TRAIN_SPECS = [
@@ -187,6 +187,7 @@ class XRAudioBank {
   }
 
   async preload() {
+    this.disposed = false;
     await Promise.all(
       Object.entries(XR_ASSETS.audio).map(async ([key, url]) => {
         try {
@@ -279,7 +280,7 @@ class XRAudioBank {
 
 /**
  * WebXR Passthrough Mixed Reality + Cyber VR Neon Cardio Dash Launcher & Engine.
- * Lazy-loads Three.js ONLY when activated.
+ * Lazy-loads Three.js ONLY when XR mode is activated.
  */
 export class CardioDashXRRunner {
   constructor(rootEl, { onSwitchMode, onExitToHub } = {}) {
@@ -304,7 +305,7 @@ export class CardioDashXRRunner {
       userMode: 'adult', // 'adult' | 'child'
       hurdleStyle: 'jump', // 'jump' | 'high_knee'
       speedMultiplier: 1.0,
-      startPhase: 'cardioWave', // 'cardioWave' | 'squatGates' | 'turboLunges' | 'stripedHurdles'
+      startPhase: 'cardioWave',
       sessionDurationSec: 120,
       repsPerSet: 5,
     };
@@ -312,32 +313,41 @@ export class CardioDashXRRunner {
     this.worldGroup = null;
     this.vrEnvGroup = null;
     this.textures = {};
-    this.customUsdzBuffers = {}; // { [slotKey]: { name, size, buffer } }
+    this.customUsdzBuffers = {};
     this.loadedUsdzTemplates = {};
     this.usdzLoadReport = {};
+    this.assetsLoading = false;
     this.pools = {};
     this.runwayLayout = null;
-    this.calibRig = null;
     this.hudBoard = null;
     this.summaryBoard = null;
+    this.lobbyPanel = null;
+    this.lobbyView = 'qr'; // 'qr' | 'mirror'
+    this.settingsExpanded = false;
+
+    this._qrOffscreenCanvas = document.createElement('canvas');
+    this._qrOffscreenCanvas.width = 256;
+    this._qrOffscreenCanvas.height = 256;
+    this._qrRenderedCode = '';
+
+    this._mirrorSubCanvas = document.createElement('canvas');
+    this._mirrorSubCanvas.width = 480;
+    this._mirrorSubCanvas.height = 280;
+
+    this._xrControllers = [];
+    this._pointerReticle = null;
+    this._hoveredHitId = null;
+    this._raycaster = null;
+    this._tempMatrix = null;
 
     this.matlessCalib = this._loadMatlessCalib();
     this.calibAnchor = { x: 0, z: 0, yaw: 0 };
-    this.calibStep = 1; // 1 = Center & Yaw Lock | 2 = Lane Ruler & 4ft Tick | 3 = Solo Nudge & Save
-    this.dwellProgress = 0;
-    this._dwellLastHead = null;
-    this._calibInputCooldown = 0;
+    this._pendingAutoAnchor = true;
     this._gamepadPrevButtons = new Map();
-    this._speechRec = null;
-    this._speechShouldRun = false;
 
     this.state = null;
     this.paused = false;
     this.standingHeadY = this.matlessCalib.standingHeadY || 1.58;
-    this.calibSamples = [];
-    this.calibTimer = 0;
-    this.calibVoiceCue = 4;
-    this.calibPhoneWaitTimer = 0;
 
     this._phoneEverConnected = false;
     this._phoneWasLive = false;
@@ -356,12 +366,12 @@ export class CardioDashXRRunner {
     this._lastFrameMs = 0;
     this._lastStatsMs = 0;
     this._lastHudSignature = '';
-    this._lastDwellSignature = '';
+    this._lastLobbySignature = '';
+    this._lastMirrorRedrawMs = 0;
     this._unsubStatus = null;
     this._unsubCmd = null;
     this._disposables = [];
 
-    // Pre-allocated math scratchpads (zero GC in render loop)
     this._vecA = null;
     this._vecB = null;
     this._matInv = null;
@@ -369,6 +379,8 @@ export class CardioDashXRRunner {
     this._onResizeBound = () => this._handleResize();
     this._onKeyDownBound = (e) => this._handleKeyDown(e);
     this._onKeyUpBound = (e) => this._handleKeyUp(e);
+    this._onPreviewPointerMoveBound = (e) => this._handlePreviewPointerMove(e);
+    this._onPreviewPointerDownBound = (e) => this._handlePreviewPointerDown(e);
   }
 
   _defaultMatlessCalib() {
@@ -423,13 +435,41 @@ export class CardioDashXRRunner {
     return (idx - 1) * this._getLaneWidthM();
   }
 
-  async open() {
+  async _ensureHeadsetLobbyCode() {
+    try {
+      const activeCode = await trackerLink.ensureHeadsetHostActive();
+      await this._renderQrForCode(activeCode);
+      return activeCode;
+    } catch (err) {
+      console.error('Headset PeerJS lobby error:', err);
+      const fallbackCode = getSavedHeadsetRoomCode() || trackerLink.roomCode || '';
+      if (fallbackCode) {
+        await this._renderQrForCode(fallbackCode);
+      }
+      return fallbackCode;
+    }
+  }
+
+  async _renderQrForCode(code) {
+    if (!code || code === this._qrRenderedCode) return;
+    this._qrRenderedCode = code;
+    await renderPairingQrToCanvas(this._qrOffscreenCanvas, code, { size: 256 });
+    const setupQrCanvas = this.root?.querySelector('#xrSetupQrCanvas');
+    if (setupQrCanvas) {
+      const ctx = setupQrCanvas.getContext('2d');
+      ctx.clearRect(0, 0, setupQrCanvas.width, setupQrCanvas.height);
+      ctx.drawImage(this._qrOffscreenCanvas, 0, 0, setupQrCanvas.width, setupQrCanvas.height);
+    }
+    this._lastLobbySignature = '';
+  }
+
+  async open({ autoStartMode = null, preSession = null } = {}) {
     this.destroy(false);
     this.root.hidden = false;
     this.root.setAttribute('aria-hidden', 'false');
     document.body.classList.add('runner-open');
 
-    const savedCode = getSavedHeadsetRoomCode();
+    const initialCode = getSavedHeadsetRoomCode() || '----';
 
     this.root.innerHTML = `
       <div class="xr-setup-shell" id="xrSetupShell">
@@ -437,46 +477,47 @@ export class CardioDashXRRunner {
           <button type="button" class="runner-ctrl-btn" id="xrBackBtn">&larr; Hub</button>
           <div class="mode-switcher-bar is-compact" role="group" aria-label="Play Mode">
             <button type="button" class="mode-switch-btn" data-play-mode="projector">2D Projector</button>
-            <button type="button" class="mode-switch-btn is-active" data-play-mode="xr">MR Holographic</button>
+            <button type="button" class="mode-switch-btn is-active" data-play-mode="xr">MR / VR Headset</button>
             <button type="button" class="mode-switch-btn" data-play-mode="tracker">Phone Tracker</button>
           </div>
         </header>
 
         <main class="xr-setup-main">
           <div class="xr-hero-head">
-            <h1 class="xr-title">Neon Cardio Dash · Matless Mixed Reality</h1>
+            <h1 class="xr-title">Neon Cardio Dash · Mixed Reality &amp; VR</h1>
             <p class="xr-subtitle">
-              Solo in-headset 3-step virtual anchor (default 5 ft wide, adjustable 3.5–6.5 ft) with 7.5m holographic railway. Pair a rear-camera tripod phone ~4 ft ahead or play headset-only.
+              Tap Enter AR or Enter VR to jump straight in. Runway auto-anchors on your floor with instant solo play or scannable QR tripod phone pairing.
             </p>
+            <span class="xr-asset-subtle-status" id="xrAssetStatus" hidden>Loading 3D assets...</span>
           </div>
+
+          <section class="xr-launch-bar">
+            <button type="button" class="btn-solid-lime xr-launch-btn" id="btnLaunchAR">
+              Enter AR (Passthrough)
+            </button>
+            <button type="button" class="btn-solid-cyan xr-launch-btn" id="btnLaunchVR">
+              Enter VR (Cyber Arena)
+            </button>
+            <button type="button" class="btn-outline xr-launch-btn" id="btnLaunchPreview3D">
+              3D Browser Preview
+            </button>
+          </section>
+          <p class="xr-cap-status" id="xrCapabilityMsg">Checking WebXR headset capabilities...</p>
 
           <div class="xr-cards-grid">
             <section class="tracker-card">
-              <span class="tracker-label">1. 4 FT REAR-CAMERA PHONE TRACKER (OPTIONAL)</span>
-              <div class="xr-pair-row">
-                <input
-                  type="text"
-                  inputmode="numeric"
-                  maxlength="4"
-                  pattern="[0-9]*"
-                  class="xr-code-input tabular-nums"
-                  id="xrPhoneCodeInput"
-                  placeholder="4-digit code"
-                  value="${savedCode}"
-                />
-                <button type="button" class="btn-solid-cyan" id="xrPairPhoneBtn">Pair Phone</button>
-                <button type="button" class="btn-outline" id="xrHeadsetOnlyBtn">Headset-Only</button>
-              </div>
-              <div class="xr-pair-status" id="xrPairStatus">
-                ${savedCode ? `Saved code ${savedCode} ready for 1-tap reconnect, or continue headset-only.` : 'No phone paired yet. Enter the 4-digit code on your tripod phone, or continue headset-only.'}
-              </div>
-              <div class="xr-pair-status" id="xrMatlessSavedInfo">
-                ${this.matlessCalib.calibrated ? `Saved solo anchor: ${this.matlessCalib.widthFt.toFixed(1)} ft wide (${(this.matlessCalib.widthFt / 3).toFixed(2)} ft/lane) · Solo Calibration Ready` : 'First session will guide you through 3-step solo in-headset calibration.'}
+              <span class="tracker-label">PHONE QR PAIRING (OPTIONAL · SOLO READY)</span>
+              <div class="xr-qr-preview-wrap">
+                <canvas id="xrSetupQrCanvas" class="xr-qr-canvas" width="148" height="148"></canvas>
+                <div>
+                  <div class="tracker-big-code tabular-nums" id="xrLobbyCodeText" style="font-size:2.1rem;">${initialCode}</div>
+                  <div class="xr-pair-status" id="xrPairStatus">Opening headset lobby (weheal-...)</div>
+                </div>
               </div>
             </section>
 
             <section class="tracker-card">
-              <span class="tracker-label">2. SESSION PRESET</span>
+              <span class="tracker-label">SESSION OPTIONS</span>
               <div class="xr-settings-row">
                 <div class="drawer-segmented">
                   <button type="button" class="drawer-seg-btn ${this.settings.userMode === 'adult' ? 'is-active' : ''}" data-xr-mode="adult">Adult</button>
@@ -506,12 +547,9 @@ export class CardioDashXRRunner {
             </section>
           </div>
 
-          <section class="tracker-card xr-usdz-uploader-card" id="xrUsdzDropZone">
-            <div class="xr-usdz-head">
-              <span class="tracker-label">3. 3D USDZ ASSETS &amp; CUSTOM UPLOADER</span>
-              <span class="xr-usdz-sub">Built-in .usdz models active — upload or drop custom .usdz / .glb files to override any object.</span>
-            </div>
-            <div class="xr-usdz-grid">
+          <details class="xr-advanced-details">
+            <summary class="xr-advanced-summary">Advanced Model Overrides (Bundled .usdz models auto-load silently)</summary>
+            <div class="xr-usdz-grid" style="margin-top:10px;">
               ${USDZ_SLOT_META.map((slot) => {
                 const custom = this.customUsdzBuffers[slot.key];
                 return `
@@ -519,12 +557,12 @@ export class CardioDashXRRunner {
                   <div class="xr-usdz-info">
                     <strong>${slot.label}</strong>
                     <span class="xr-usdz-status ${custom ? 'is-custom' : ''}" id="usdzStatus_${slot.key}">
-                      ${custom ? `Custom: ${custom.name}` : `Default: ${slot.defaultFile}`}
+                      ${custom ? `Custom: ${custom.name}` : `Bundled: ${slot.defaultFile}`}
                     </span>
                   </div>
                   <div class="xr-usdz-actions">
                     <label class="btn-outline xr-upload-btn">
-                      <span>Upload</span>
+                      <span>Override</span>
                       <input type="file" accept=".usdz,.usd,.usda,.usdc,.glb,.gltf" data-usdz-input="${slot.key}" hidden />
                     </label>
                     <button type="button" class="btn-outline xr-reset-btn" data-usdz-reset="${slot.key}" ${custom ? '' : 'hidden'}>Reset</button>
@@ -533,48 +571,27 @@ export class CardioDashXRRunner {
                 `;
               }).join('')}
             </div>
-          </section>
-
-          <section class="xr-launch-bar">
-            <button type="button" class="btn-solid-lime xr-launch-btn" id="btnLaunchAR">
-              Enter Holographic MR (Passthrough)
-            </button>
-            <button type="button" class="btn-solid-cyan xr-launch-btn" id="btnLaunchVR">
-              Enter Enclosed VR (Cyber Tunnel)
-            </button>
-            <button type="button" class="btn-outline xr-launch-btn" id="btnLaunchPreview3D">
-              3D Browser Preview (No Headset)
-            </button>
-          </section>
-          <p class="xr-cap-status" id="xrCapabilityMsg">Checking WebXR headset capabilities...</p>
+          </details>
         </main>
       </div>
 
       <div id="xrViewportLayer" class="xr-viewport-layer" hidden>
         <div id="xrDomOverlay" class="xr-dom-overlay">
+          <button type="button" class="runner-ctrl-btn" id="xrOverlayPanelBtn">Menu</button>
           <button type="button" class="runner-ctrl-btn" id="xrRecenterOverlayBtn">Recenter</button>
-          <button type="button" class="runner-ctrl-btn" id="xrSoloCalibBtn">3-Step Calib</button>
-          <button type="button" class="runner-ctrl-btn" id="xrStartOverlayBtn">Start / Pause</button>
-          <button type="button" class="runner-ctrl-btn" id="xrNextPhaseBtn">Next Phase &raquo;</button>
-          <button type="button" class="runner-ctrl-btn" id="xrExitSessionBtn">Exit XR</button>
-
-          <div id="xrCalibOverlayBar" class="xr-calib-overlay-bar" hidden>
-            <button type="button" class="runner-ctrl-btn" id="xrCalibConfirmBtn">Confirm Step</button>
-            <button type="button" class="runner-ctrl-btn" id="xrCalibNarrowBtn">&minus; Width</button>
-            <button type="button" class="runner-ctrl-btn" id="xrCalibWideBtn">+ Width</button>
-            <button type="button" class="runner-ctrl-btn" data-nudge="x-">&larr; X</button>
-            <button type="button" class="runner-ctrl-btn" data-nudge="x+">X &rarr;</button>
-            <button type="button" class="runner-ctrl-btn" data-nudge="z-">&uarr; Z</button>
-            <button type="button" class="runner-ctrl-btn" data-nudge="z+">Z &darr;</button>
-            <button type="button" class="runner-ctrl-btn" data-nudge="yaw-">&olarr; Yaw</button>
-            <button type="button" class="runner-ctrl-btn" data-nudge="yaw+">Yaw &orarr;</button>
-            <button type="button" class="runner-ctrl-btn" id="xrCalibSkipSavedBtn">Use Saved</button>
-          </div>
+          <button type="button" class="runner-ctrl-btn" id="xrExitSessionBtn">Exit</button>
         </div>
       </div>
     `;
 
     this._bindSetupUiEvents();
+    this._ensureHeadsetLobbyCode();
+
+    if (autoStartMode) {
+      await this.launchSession(autoStartMode, preSession);
+      return;
+    }
+
     await this._checkXrSupport();
   }
 
@@ -584,7 +601,7 @@ export class CardioDashXRRunner {
     const vrBtn = this.root.querySelector('#btnLaunchVR');
 
     if (!navigator.xr) {
-      capEl.textContent = 'WebXR not detected on this browser — use 3D Browser Preview to test or open on Meta Quest / Android XR Chrome.';
+      capEl.textContent = 'WebXR headset browser not detected — use 3D Browser Preview here or open on Quest / Android XR.';
       arBtn.disabled = true;
       vrBtn.disabled = true;
       return;
@@ -599,22 +616,22 @@ export class CardioDashXRRunner {
     vrBtn.disabled = !vrOk;
 
     if (arOk && vrOk) {
-      capEl.textContent = 'Headset ready: both Passthrough MR (immersive-ar) and Enclosed VR (immersive-vr) are supported.';
+      capEl.textContent = 'Headset ready: Enter AR or Enter VR directly.';
       capEl.classList.add('is-ok');
     } else if (arOk) {
-      capEl.textContent = 'Passthrough MR (immersive-ar) supported on this device.';
+      capEl.textContent = 'Passthrough AR ready.';
       capEl.classList.add('is-ok');
     } else if (vrOk) {
-      capEl.textContent = 'Enclosed VR (immersive-vr) supported on this headset.';
+      capEl.textContent = 'Enclosed VR ready.';
       capEl.classList.add('is-ok');
     } else {
-      capEl.textContent = 'No immersive XR hardware active — 3D Browser Preview is available below.';
+      capEl.textContent = 'No XR headset active — 3D Browser Preview available.';
     }
   }
 
   _bindSetupUiEvents() {
     this.root.querySelector('#xrBackBtn').addEventListener('click', () => {
-      this.destroy(true);
+      this.destroy(false);
       this.onExitToHub();
     });
 
@@ -628,44 +645,34 @@ export class CardioDashXRRunner {
       });
     });
 
-    const codeInput = this.root.querySelector('#xrPhoneCodeInput');
-    const pairBtn = this.root.querySelector('#xrPairPhoneBtn');
-    const headsetOnlyBtn = this.root.querySelector('#xrHeadsetOnlyBtn');
     const pairStatusEl = this.root.querySelector('#xrPairStatus');
+    const codeTextEl = this.root.querySelector('#xrLobbyCodeText');
 
     const updatePairText = (snap) => {
-      if (snap.connected) {
-        const rtt = snap.rttMs !== null ? ` • LIVE ${snap.rttMs} ms` : ' • LIVE';
-        pairStatusEl.textContent = `Phone ${snap.roomCode} Paired${rtt} (Hybrid Foot + Headset Mode)`;
-        pairStatusEl.className = 'xr-pair-status is-live';
-      } else if (snap.status === 'connecting' || snap.status === 'loading') {
-        pairStatusEl.textContent = `Connecting to Phone ${snap.roomCode}...`;
-        pairStatusEl.className = 'xr-pair-status';
-      } else if (snap.status === 'error') {
-        pairStatusEl.textContent = snap.errorMsg || 'Connection failed. Retry or continue headset-only.';
-        pairStatusEl.className = 'xr-pair-status is-error';
+      if (codeTextEl && snap.roomCode) {
+        codeTextEl.textContent = snap.roomCode;
       }
+      if (snap.roomCode) {
+        this._renderQrForCode(snap.roomCode);
+      }
+      if (pairStatusEl) {
+        if (snap.connected) {
+          const rtt = snap.rttMs !== null ? ` · LIVE ${snap.rttMs} ms` : ' · LIVE';
+          pairStatusEl.textContent = `Phone paired (weheal-${snap.roomCode})${rtt}`;
+          pairStatusEl.className = 'xr-pair-status is-live';
+        } else if (snap.status === 'waiting') {
+          pairStatusEl.textContent = `Scan QR or join weheal-${snap.roomCode} (Optional)`;
+          pairStatusEl.className = 'xr-pair-status';
+        } else if (snap.status === 'error') {
+          pairStatusEl.textContent = snap.errorMsg || 'Lobby error — Solo mode still active.';
+          pairStatusEl.className = 'xr-pair-status is-error';
+        }
+      }
+      this._lastLobbySignature = '';
     };
 
     this._unsubStatus = trackerLink.subscribeStatus(updatePairText);
     updatePairText(trackerLink.getStatusSnapshot());
-
-    pairBtn.addEventListener('click', async () => {
-      audioEngine.unlock();
-      const code = codeInput.value.trim();
-      saveHeadsetRoomCode(code);
-      try {
-        await trackerLink.connectHeadsetToPhone(code);
-      } catch {
-        // Status banner reflects error
-      }
-    });
-
-    headsetOnlyBtn.addEventListener('click', () => {
-      trackerLink.disconnect();
-      pairStatusEl.textContent = 'Headset-Only Mode active (6DoF head & hands fallback).';
-      pairStatusEl.className = 'xr-pair-status';
-    });
 
     this.root.querySelectorAll('[data-xr-mode]').forEach((b) => {
       b.addEventListener('click', () => {
@@ -678,6 +685,7 @@ export class CardioDashXRRunner {
       b.addEventListener('click', () => {
         this.settings.hurdleStyle = b.dataset.xrHurdle;
         this.root.querySelectorAll('[data-xr-hurdle]').forEach((x) => x.classList.toggle('is-active', x === b));
+        this._lastLobbySignature = '';
       });
     });
 
@@ -686,6 +694,7 @@ export class CardioDashXRRunner {
     speedSlider.addEventListener('input', () => {
       this.settings.speedMultiplier = Number(speedSlider.value);
       speedVal.textContent = `${this.settings.speedMultiplier.toFixed(1)}x`;
+      this._lastLobbySignature = '';
     });
 
     this.root.querySelectorAll('[data-xr-phase]').forEach((b) => {
@@ -700,41 +709,19 @@ export class CardioDashXRRunner {
     this.root.querySelector('#btnLaunchPreview3D').addEventListener('click', () => this.launchSession('preview'));
 
     this.root.querySelector('#xrRecenterOverlayBtn').addEventListener('click', () => this.recenterWorldToPlayer(true));
-    this.root.querySelector('#xrSoloCalibBtn').addEventListener('click', () => {
-      if (this.state) this.startSoloCalibrationFlow(false);
-    });
-    this.root.querySelector('#xrStartOverlayBtn').addEventListener('click', () => {
+    this.root.querySelector('#xrOverlayPanelBtn').addEventListener('click', () => {
       if (!this.state) return;
-      if (this.state.screen === 'ready') this.startSoloCalibrationFlow(false);
-      else if (this.state.screen === 'calib_flow') this._confirmCalibrationStep();
-      else if (this.state.screen === 'ended') this._resetAndStart();
-      else this.paused = !this.paused;
-    });
-    this.root.querySelector('#xrNextPhaseBtn').addEventListener('click', () => this._skipOrAdvancePhase());
-    this.root.querySelector('#xrExitSessionBtn').addEventListener('click', () => this.endXrSession());
-
-    // Solo 3-step calibration overlay strip buttons
-    this.root.querySelector('#xrCalibConfirmBtn').addEventListener('click', () => this._confirmCalibrationStep());
-    this.root.querySelector('#xrCalibNarrowBtn').addEventListener('click', () => this._adjustWidthFt(-0.25));
-    this.root.querySelector('#xrCalibWideBtn').addEventListener('click', () => this._adjustWidthFt(0.25));
-    this.root.querySelector('#xrCalibSkipSavedBtn').addEventListener('click', () => {
-      if (this.state && this.state.screen === 'calib_flow') {
-        this._finishSoloCalibAndStartStance();
+      if (this.state.screen === 'playing' || this.state.screen === 'countdown') {
+        this.paused = !this.paused;
+        this._lastLobbySignature = '';
+      } else {
+        this.lobbyView = this.lobbyView === 'qr' ? 'mirror' : 'qr';
+        this._lastLobbySignature = '';
       }
     });
-    this.root.querySelectorAll('[data-nudge]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const dir = btn.dataset.nudge;
-        if (dir === 'x-') this._applySoloNudge(-0.04, 0, 0);
-        else if (dir === 'x+') this._applySoloNudge(0.04, 0, 0);
-        else if (dir === 'z-') this._applySoloNudge(0, -0.04, 0);
-        else if (dir === 'z+') this._applySoloNudge(0, 0.04, 0);
-        else if (dir === 'yaw-') this._applySoloNudge(0, 0, 0.03);
-        else if (dir === 'yaw+') this._applySoloNudge(0, 0, -0.03);
-      });
-    });
+    this.root.querySelector('#xrExitSessionBtn').addEventListener('click', () => this.endXrSession());
 
-    // Custom USDZ Uploader per-slot file pickers, reset buttons & drag-drop auto-matching
+    // Optional collapsed Advanced Model Override inputs
     const handleCustomFile = async (slotKey, file) => {
       if (!file) return;
       const statusEl = this.root.querySelector(`#usdzStatus_${slotKey}`);
@@ -750,16 +737,15 @@ export class CardioDashXRRunner {
         this.GLTFLoader = deps.GLTFLoader;
         this.USDLoader = deps.USDLoader;
         this.RoomEnvironment = deps.RoomEnvironment;
-        // Validate parse right away so the user knows immediately the USDZ/GLB works
         await this._parseModelFromBuffer(file.name, buffer.slice(0));
         this.customUsdzBuffers[slotKey] = { name: file.name, size: file.size, buffer };
         if (statusEl) {
-          statusEl.textContent = `Custom: ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB) ✓`;
+          statusEl.textContent = `Custom: ${file.name}`;
           statusEl.className = 'xr-usdz-status is-custom';
         }
         if (resetBtn) resetBtn.hidden = false;
       } catch (err) {
-        console.warn('Custom USDZ validation error:', err);
+        console.warn(`Custom override parse failed for ${file.name}:`, err);
         if (statusEl) {
           statusEl.textContent = `Invalid model: ${err?.message || 'Parse failed'}`;
           statusEl.className = 'xr-usdz-status is-error';
@@ -782,36 +768,12 @@ export class CardioDashXRRunner {
         const meta = USDZ_SLOT_META.find((m) => m.key === key);
         const statusEl = this.root.querySelector(`#usdzStatus_${key}`);
         if (statusEl && meta) {
-          statusEl.textContent = `Default: ${meta.defaultFile}`;
+          statusEl.textContent = `Bundled: ${meta.defaultFile}`;
           statusEl.className = 'xr-usdz-status';
         }
         btn.hidden = true;
       });
     });
-
-    const dropZone = this.root.querySelector('#xrUsdzDropZone');
-    if (dropZone) {
-      dropZone.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        dropZone.classList.add('is-dragover');
-      });
-      dropZone.addEventListener('dragleave', () => {
-        dropZone.classList.remove('is-dragover');
-      });
-      dropZone.addEventListener('drop', (e) => {
-        e.preventDefault();
-        dropZone.classList.remove('is-dragover');
-        const files = Array.from(e.dataTransfer?.files || []);
-        files.forEach((f) => {
-          const lower = f.name.toLowerCase();
-          if (lower.includes('squat')) handleCustomFile('squatGate', f);
-          else if (lower.includes('lunge')) handleCustomFile('lungePad', f);
-          else if (lower.includes('coin')) handleCustomFile('coin', f);
-          else if (lower.includes('train')) handleCustomFile('train', f);
-          else if (lower.includes('hurdle')) handleCustomFile('hurdle', f);
-        });
-      });
-    }
 
     this._unsubCmd = trackerLink.onCommand((cmd) => this._handleRemoteCommand(cmd));
   }
@@ -822,8 +784,7 @@ export class CardioDashXRRunner {
       this.recenterWorldToPlayer(true);
     } else if (cmd.action === 'start') {
       if (!this.state) return;
-      if (this.state.screen === 'ready') this.startSoloCalibrationFlow(true);
-      else if (this.state.screen === 'calib_flow') this._confirmCalibrationStep();
+      if (this.state.screen === 'ready') this._startFromLobby();
       else if (this.state.screen === 'ended') this._resetAndStart();
       else this.paused = false;
     } else if (cmd.action === 'pause') {
@@ -838,10 +799,11 @@ export class CardioDashXRRunner {
       if (typeof cmd.payload.speedMultiplier === 'number') {
         this.settings.speedMultiplier = Math.max(0.5, Math.min(1.8, cmd.payload.speedMultiplier));
       }
+      this._lastLobbySignature = '';
     }
   }
 
-  async launchSession(mode) {
+  async launchSession(mode, preSession = null) {
     this.sessionMode = mode;
     audioEngine.unlock();
     this.voice.unlock();
@@ -849,7 +811,32 @@ export class CardioDashXRRunner {
     const setupShell = this.root.querySelector('#xrSetupShell');
     const viewportLayer = this.root.querySelector('#xrViewportLayer');
     const capEl = this.root.querySelector('#xrCapabilityMsg');
-    capEl.textContent = 'Loading Three.js Mixed Reality engine & USDZ models...';
+    const assetStatusEl = this.root.querySelector('#xrAssetStatus');
+
+    // Request WebXR session immediately on user gesture before async Three.js/USDZ loads
+    let session = preSession || null;
+    if (mode !== 'preview' && !session) {
+      try {
+        const overlayRoot = this.root.querySelector('#xrDomOverlay');
+        const sessionInit = {
+          optionalFeatures: ['local-floor', 'hand-tracking', ...(mode === 'immersive-ar' && overlayRoot ? ['dom-overlay'] : [])],
+        };
+        if (mode === 'immersive-ar' && overlayRoot) {
+          sessionInit.domOverlay = { root: overlayRoot };
+        }
+        session = await navigator.xr.requestSession(mode, sessionInit);
+      } catch (err) {
+        console.error('Failed to request WebXR session:', err);
+        if (capEl) capEl.textContent = `XR launch failed: ${err?.message || 'Session declined or unsupported.'}`;
+        return;
+      }
+    }
+
+    if (assetStatusEl) {
+      assetStatusEl.hidden = false;
+      assetStatusEl.textContent = 'Loading 3D assets...';
+    }
+    this.assetsLoading = true;
 
     try {
       const { THREE, GLTFLoader, USDLoader, RoomEnvironment } = await loadThreeDeps();
@@ -860,36 +847,36 @@ export class CardioDashXRRunner {
       this._vecA = new THREE.Vector3();
       this._vecB = new THREE.Vector3();
       this._matInv = new THREE.Matrix4();
+      this._raycaster = new THREE.Raycaster();
+      this._tempMatrix = new THREE.Matrix4();
+
+      // Ensure headset host lobby is running so QR & 4-digit code are ready immediately
+      this._ensureHeadsetLobbyCode();
 
       await Promise.all([this.audioBank.preload(), this._buildSceneAndPools()]);
+      this.assetsLoading = false;
+      if (assetStatusEl) assetStatusEl.hidden = true;
 
       setupShell.hidden = true;
       viewportLayer.hidden = false;
 
       if (mode === 'preview') {
-        // Non-XR 3D desktop preview (framed so entire 1.55m x 0.87m floor mat & lunge pad are visible)
-        this.camera.position.set(0, 1.64, 1.32);
-        this.camera.lookAt(0, 0.52, -2.6);
+        this.camera.position.set(0, 1.56, 1.25);
+        this.camera.lookAt(0, 1.15, -1.6);
         this.vrEnvGroup.visible = true;
         this.scene.background = new THREE.Color(0x03050a);
         window.addEventListener('resize', this._onResizeBound);
         window.addEventListener('keydown', this._onKeyDownBound);
         window.addEventListener('keyup', this._onKeyUpBound);
+        this.renderer.domElement.addEventListener('pointermove', this._onPreviewPointerMoveBound);
+        this.renderer.domElement.addEventListener('pointerdown', this._onPreviewPointerDownBound);
         this._resetState();
+        this._pendingAutoAnchor = false;
         this._lastFrameMs = performance.now();
         this.renderer.setAnimationLoop((t) => this._frameLoop(t));
         return;
       }
 
-      const overlayRoot = this.root.querySelector('#xrDomOverlay');
-      const sessionInit = {
-        optionalFeatures: ['local-floor', 'hand-tracking', ...(mode === 'immersive-ar' ? ['dom-overlay'] : [])],
-      };
-      if (mode === 'immersive-ar' && overlayRoot) {
-        sessionInit.domOverlay = { root: overlayRoot };
-      }
-
-      const session = await navigator.xr.requestSession(mode, sessionInit);
       this.xrSession = session;
 
       if (mode === 'immersive-ar') {
@@ -902,25 +889,19 @@ export class CardioDashXRRunner {
         this.renderer.setClearColor(0x03050a, 1);
       }
 
-      session.addEventListener('select', () => {
-        if (!this.state) return;
-        if (this.state.screen === 'ready') {
-          this.startSoloCalibrationFlow(false);
-        } else if (this.state.screen === 'calib_flow') {
-          this._confirmCalibrationStep();
-        } else if (this.state.screen === 'ended') {
-          this._resetAndStart();
-        } else if (this.state.screen === 'playing') {
-          this.recenterWorldToPlayer(true);
-        }
+      this._attachXrControllerPointers();
+
+      session.addEventListener('select', (ev) => {
+        this._handleXrSelect(ev);
       });
 
       session.addEventListener('squeeze', () => {
         if (!this.state) return;
         if (this.state.screen === 'playing') {
+          this.paused = !this.paused;
+          this._lastLobbySignature = '';
+        } else {
           this.recenterWorldToPlayer(true);
-        } else if (this.state.screen === 'calib_flow') {
-          this._confirmCalibrationStep();
         }
       });
 
@@ -930,19 +911,28 @@ export class CardioDashXRRunner {
 
       await this.renderer.xr.setSession(session);
       this._resetState();
+      this._pendingAutoAnchor = true;
       this._lastFrameMs = performance.now();
       this.renderer.setAnimationLoop((t, frame) => this._frameLoop(t, frame));
     } catch (err) {
+      this.assetsLoading = false;
+      if (assetStatusEl) assetStatusEl.hidden = true;
       console.error('Failed to launch XR session:', err);
+      if (session) {
+        try {
+          await session.end();
+        } catch {
+          // Ignore
+        }
+      }
       setupShell.hidden = false;
       viewportLayer.hidden = true;
-      capEl.textContent = `XR launch failed: ${err?.message || 'Session declined or unsupported.'}`;
+      if (capEl) capEl.textContent = `XR launch failed: ${err?.message || 'Unable to initialize 3D engine.'}`;
     }
   }
 
   _onXrSessionEnded() {
     this.xrSession = null;
-    this._stopVoiceCommands();
     if (this.renderer) {
       this.renderer.setAnimationLoop(null);
     }
@@ -962,6 +952,13 @@ export class CardioDashXRRunner {
         this._onXrSessionEnded();
       }
     } else {
+      window.removeEventListener('resize', this._onResizeBound);
+      window.removeEventListener('keydown', this._onKeyDownBound);
+      window.removeEventListener('keyup', this._onKeyUpBound);
+      if (this.renderer?.domElement) {
+        this.renderer.domElement.removeEventListener('pointermove', this._onPreviewPointerMoveBound);
+        this.renderer.domElement.removeEventListener('pointerdown', this._onPreviewPointerDownBound);
+      }
       this._onXrSessionEnded();
     }
   }
@@ -985,7 +982,6 @@ export class CardioDashXRRunner {
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 45);
 
-    // Balanced 3-point holographic lighting + Studio PMREM Environment for PBR USDZ materials
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     const envTarget = pmrem.fromScene(new this.RoomEnvironment(), 0.04);
     this.scene.environment = envTarget.texture;
@@ -1001,7 +997,6 @@ export class CardioDashXRRunner {
     rimLight.position.set(-2.0, 2.5, -4.0);
     this.scene.add(rimLight);
 
-    // Preload 2D track textures cleanly
     const texLoader = new THREE.TextureLoader();
     const maxAniso = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     await Promise.all(
@@ -1029,7 +1024,7 @@ export class CardioDashXRRunner {
       )
     );
 
-    // Load all 5 USDZ models (custom uploads first, then /assets/models/*.usdz)
+    // Auto-load all bundled .usdz assets silently
     this.loadedUsdzTemplates = {};
     this.usdzLoadReport = {};
     await Promise.all(
@@ -1043,24 +1038,55 @@ export class CardioDashXRRunner {
             this.usdzLoadReport[key] = 'fallback';
           }
         } catch (err) {
-          console.warn(`USDZ load fallback triggered for ${key}:`, err);
+          console.error(`USDZ asset error [${key}]:`, err);
           this.usdzLoadReport[key] = 'error';
         }
       })
     );
 
-    // Root world anchor (locked to player feet + yaw on Recenter / Solo Calibration)
     this.worldGroup = new THREE.Group();
     this.worldGroup.position.set(0, 0.005, 0);
     this.scene.add(this.worldGroup);
 
     this._buildVrCyberTunnel();
     this._buildFloorRunwayAndPortal();
-    this._buildCalibRig();
     this._buildEntityPools();
     this._buildFootRings();
-    this._buildFloatingHudAndSummary();
+    this._buildFloatingHudAndLobby();
     this._applyMatlessLayout();
+  }
+
+  _attachXrControllerPointers() {
+    if (!this.renderer || !this.scene || !this.THREE) return;
+    const THREE = this.THREE;
+    this._xrControllers = [];
+
+    const lineGeo = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0, 0, -3.2),
+    ]);
+    const lineMat = new THREE.LineBasicMaterial({
+      color: 0x00f5ff,
+      transparent: true,
+      opacity: 0.78,
+    });
+    this._disposables.push(lineGeo, lineMat);
+
+    for (let i = 0; i < 2; i++) {
+      const ctrl = this.renderer.xr.getController(i);
+      const line = new THREE.Line(lineGeo, lineMat);
+      line.name = `xrRay_${i}`;
+      ctrl.add(line);
+      this.scene.add(ctrl);
+      this._xrControllers.push({ ctrl, line });
+    }
+
+    const retGeo = new THREE.SphereGeometry(0.016, 12, 12);
+    const retMat = new THREE.MeshBasicMaterial({ color: 0x39ff14 });
+    this._pointerReticle = new THREE.Mesh(retGeo, retMat);
+    this._pointerReticle.visible = false;
+    this.scene.add(this._pointerReticle);
+    this._disposables.push(retGeo, retMat);
   }
 
   async _parseModelFromBuffer(fileName, buffer) {
@@ -1119,18 +1145,36 @@ export class CardioDashXRRunner {
     }
 
     const candidates = XR_ASSETS.usdz[slotKey] || [];
+    let lastError = null;
     for (const url of candidates) {
       try {
         const res = await fetch(url, { method: 'GET' });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          lastError = new Error(`HTTP ${res.status} on ${url}`);
+          continue;
+        }
         const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (ct.includes('text/html') || ct.includes('application/json')) continue;
+        if (ct.includes('text/html') || ct.includes('application/json')) {
+          lastError = new Error(`Unexpected content-type "${ct}" for ${url}`);
+          continue;
+        }
         const ab = await res.arrayBuffer();
-        if (!ab || ab.byteLength < 16) continue;
+        if (!ab || ab.byteLength < 16) {
+          lastError = new Error(`Empty response buffer for ${url}`);
+          continue;
+        }
+        const headerSample = new TextDecoder('ascii').decode(new Uint8Array(ab.slice(0, 16))).trim().toLowerCase();
+        if (headerSample.startsWith('<!doc') || headerSample.startsWith('<html')) {
+          lastError = new Error(`HTML fallback payload received for ${url}`);
+          continue;
+        }
         return await this._parseModelFromBuffer(url, ab);
       } catch (err) {
-        console.warn(`Could not load ${url}:`, err);
+        lastError = err;
       }
+    }
+    if (lastError) {
+      console.error(`Failed loading USDZ asset for ${slotKey} (${candidates.join(', ')}):`, lastError);
     }
     return null;
   }
@@ -1163,9 +1207,6 @@ export class CardioDashXRRunner {
     return clonedMats;
   }
 
-  /**
-   * Normalizes any USDZ/GLB scene into consistent meters, centered X/Z, grounded at y=0 (or centered Y).
-   */
   _normalizeUsdzModel(rawTemplate, opts = {}) {
     const THREE = this.THREE;
     const rawClone = rawTemplate.clone(true);
@@ -1231,9 +1272,6 @@ export class CardioDashXRRunner {
     return { group: wrapper, box: finalBox, size: finalSize };
   }
 
-  /**
-   * Clones train.usdz materials and shifts hull albedo + neon emissive into each of the 4 lane train colors.
-   */
   _createUsdzTrainVariant(template, spec) {
     const THREE = this.THREE;
     const norm = this._normalizeUsdzModel(template, {
@@ -1268,7 +1306,6 @@ export class CardioDashXRRunner {
       child.material = Array.isArray(child.material) ? clonedMats : clonedMats[0];
     });
 
-    // Attach twin volumetric headlight beams + subtle neon rail glow frame at the front (+Z)
     const frontZ = Math.max(0.45, norm.box.max.z);
     const orbGeo = new THREE.SphereGeometry(0.036, 10, 10);
     const orbMat = new THREE.MeshBasicMaterial({ color: 0xfff0a8 });
@@ -1357,7 +1394,6 @@ export class CardioDashXRRunner {
       railEdges.push([leftEdge, rightEdge]);
     }
 
-    // Matless Virtual Standing Zone Frame (z=0 to z=-0.87, scaled dynamically to 3.5-6.5 ft)
     const perimMat = new THREE.MeshBasicMaterial({ color: 0x00f5ff, transparent: true, opacity: 0.88, depthWrite: false });
     const frontBackGeo = new THREE.PlaneGeometry(1, 0.024);
     const sideGeo = new THREE.PlaneGeometry(0.024, MAT_DEPTH_M);
@@ -1383,7 +1419,6 @@ export class CardioDashXRRunner {
       return side;
     });
 
-    // Subtle 4 ft tripod phone range tick along floor (z = -1.2192m)
     const phoneTickBar = new THREE.Mesh(
       new THREE.PlaneGeometry(0.92, 0.018),
       new THREE.MeshBasicMaterial({ color: 0xffd500, transparent: true, opacity: 0.52, depthWrite: false })
@@ -1411,7 +1446,6 @@ export class CardioDashXRRunner {
       phoneTickLabel,
     };
 
-    // Distant Neon Cyber-Portal Arch at z = -7.5m (multi-part group)
     const portal = new THREE.Group();
     portal.position.set(0, 0, -RUNWAY_LEN_M);
     const pylonGeo = new THREE.BoxGeometry(0.16, 1.85, 0.22);
@@ -1438,74 +1472,6 @@ export class CardioDashXRRunner {
     veil.position.set(0, 0.9, -0.05);
     portal.add(veil);
     this.worldGroup.add(portal);
-  }
-
-  _buildCalibRig() {
-    const THREE = this.THREE;
-    const g = new THREE.Group();
-    g.visible = false;
-
-    const rulerBar = new THREE.Mesh(
-      new THREE.PlaneGeometry(1, 0.036),
-      new THREE.MeshBasicMaterial({ color: 0x00f5ff, transparent: true, opacity: 0.95, depthWrite: false })
-    );
-    rulerBar.rotation.x = -Math.PI / 2;
-    rulerBar.position.set(0, 0.012, -0.44);
-    g.add(rulerBar);
-
-    const laneDividerGeo = new THREE.PlaneGeometry(0.022, 1.35);
-    const laneDivMat = new THREE.MeshBasicMaterial({ color: 0xffd500, transparent: true, opacity: 0.92, depthWrite: false });
-    const dividers = [-1.5, -0.5, 0.5, 1.5].map(() => {
-      const m = new THREE.Mesh(laneDividerGeo, laneDivMat);
-      m.rotation.x = -Math.PI / 2;
-      m.position.set(0, 0.013, -0.55);
-      g.add(m);
-      return m;
-    });
-
-    const phoneCone = new THREE.Mesh(
-      new THREE.RingGeometry(0.11, 0.15, 24),
-      new THREE.MeshBasicMaterial({ color: 0xffd500, side: THREE.DoubleSide, transparent: true, opacity: 0.95 })
-    );
-    phoneCone.rotation.x = -Math.PI / 2;
-    phoneCone.position.set(0, 0.014, -PHONE_TRIPOD_RANGE_M);
-    g.add(phoneCone);
-
-    const phoneBadgeTex = this._makeTextBadgeTexture('TRIPOD PHONE (4 FT)', '#ffd500', 'rgba(4,8,18,0.92)');
-    const phoneBadge = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.76, 0.19),
-      new THREE.MeshBasicMaterial({ map: phoneBadgeTex, transparent: true, side: THREE.DoubleSide })
-    );
-    phoneBadge.position.set(0, 0.34, -PHONE_TRIPOD_RANGE_M);
-    g.add(phoneBadge);
-
-    // 3D Dwell-Ring + Step Guide Panel floating ahead at eye height
-    const panelCanvas = document.createElement('canvas');
-    panelCanvas.width = 1024;
-    panelCanvas.height = 512;
-    const panelTex = new THREE.CanvasTexture(panelCanvas);
-    panelTex.colorSpace = THREE.SRGBColorSpace;
-    this._disposables.push(panelTex);
-
-    const panelMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.38, 0.69),
-      new THREE.MeshBasicMaterial({ map: panelTex, transparent: true, side: THREE.DoubleSide })
-    );
-    panelMesh.position.set(0, 1.22, -1.75);
-    g.add(panelMesh);
-
-    this.calibRig = {
-      group: g,
-      rulerBar,
-      dividers,
-      phoneCone,
-      phoneBadge,
-      panelCanvas,
-      panelCtx: panelCanvas.getContext('2d'),
-      panelTex,
-      panelMesh,
-    };
-    this.worldGroup.add(g);
   }
 
   _applyMatlessLayout() {
@@ -1535,14 +1501,6 @@ export class CardioDashXRRunner {
       frontEdge.scale.x = matW;
       sideBars[0].position.x = -matW / 2;
       sideBars[1].position.x = matW / 2;
-    }
-
-    if (this.calibRig) {
-      this.calibRig.rulerBar.scale.x = matW;
-      const divOffsets = [-matW / 2, -laneW / 2, laneW / 2, matW / 2];
-      this.calibRig.dividers.forEach((d, idx) => {
-        d.position.x = divOffsets[idx];
-      });
     }
 
     if (this.pools.singleHurdles) {
@@ -1581,13 +1539,11 @@ export class CardioDashXRRunner {
     const h = 0.65;
     const len = 1.65;
 
-    // 1. Dark steel undercarriage chassis + bogies
     const bogieMat = new THREE.MeshStandardMaterial({ color: 0x161b26, metalness: 0.85, roughness: 0.42 });
     const chassis = new THREE.Mesh(new THREE.BoxGeometry(w * 0.92, 0.12, len * 0.96), bogieMat);
     chassis.position.set(0, 0.06, 0);
     g.add(chassis);
 
-    // 2. Main locomotive hull with crisp top/front PNG texture + neon accent trim
     const bodyTex = this.textures[spec.key] || null;
     const bodyMat = new THREE.MeshStandardMaterial({
       color: bodyTex ? 0xffffff : spec.hex,
@@ -1601,7 +1557,6 @@ export class CardioDashXRRunner {
     hull.position.set(0, 0.12 + (h - 0.14) / 2, 0);
     g.add(hull);
 
-    // Translucent neon holographic edge wireframe
     const edgeWire = new THREE.LineSegments(
       new THREE.EdgesGeometry(new THREE.BoxGeometry(w + 0.008, h - 0.12, len + 0.008)),
       new THREE.LineBasicMaterial({ color: spec.hex, transparent: true, opacity: 0.88 })
@@ -1609,7 +1564,6 @@ export class CardioDashXRRunner {
     edgeWire.position.copy(hull.position);
     g.add(edgeWire);
 
-    // 3. Roof HVAC pods (multi-scale mechanical silhouette)
     const podGeo = new THREE.BoxGeometry(w * 0.56, 0.06, 0.28);
     [-0.42, 0.08, 0.48].forEach((pz) => {
       const pod = new THREE.Mesh(podGeo, bogieMat);
@@ -1617,13 +1571,11 @@ export class CardioDashXRRunner {
       g.add(pod);
     });
 
-    // 4. Front cab windshield visor (+Z faces oncoming player)
     const glassMat = new THREE.MeshStandardMaterial({ color: 0x050b16, roughness: 0.1, metalness: 0.9 });
     const visor = new THREE.Mesh(new THREE.BoxGeometry(w * 0.78, 0.18, 0.03), glassMat);
     visor.position.set(0, 0.44, len / 2 + 0.005);
     g.add(visor);
 
-    // 5. Twin glowing 3D headlight orbs + volumetric additive floor beam cones
     const orbGeo = new THREE.SphereGeometry(0.042, 10, 10);
     const orbMat = new THREE.MeshBasicMaterial({ color: 0xfff0a8 });
     const coneGeo = new THREE.ConeGeometry(0.28, 1.45, 16, 1, true);
@@ -1653,7 +1605,6 @@ export class CardioDashXRRunner {
   _buildEntityPools() {
     const THREE = this.THREE;
 
-    // 1. Trains Pool (8 slots: 2 per color variant from train.usdz with color shifting)
     const trainPool = [];
     for (let i = 0; i < 8; i++) {
       const vIdx = i % TRAIN_SPECS.length;
@@ -1670,7 +1621,6 @@ export class CardioDashXRRunner {
       trainPool.push({ mesh: meshGroup, variantIndex: vIdx, inUse: false });
     }
 
-    // 2. Coins Pool (18 slots from coin.usdz / coins.usdz)
     const coinPool = [];
     const coinGeo = new THREE.CylinderGeometry(0.14, 0.14, 0.032, 20);
     coinGeo.rotateX(Math.PI / 2);
@@ -1696,7 +1646,6 @@ export class CardioDashXRRunner {
       coinPool.push({ mesh: coinObj, inUse: false });
     }
 
-    // 3. Hurdles Pool (4 single-track 0.46m + 3 full-width 1.55m from hurdle.usdz)
     const createHurdleMesh = (widthM) => {
       if (this.loadedUsdzTemplates.hurdle) {
         const norm = this._normalizeUsdzModel(this.loadedUsdzTemplates.hurdle, {
@@ -1746,7 +1695,6 @@ export class CardioDashXRRunner {
     const singleHurdlePool = Array.from({ length: 4 }, () => ({ mesh: createHurdleMesh(0.46), inUse: false }));
     const fullHurdlePool = Array.from({ length: 3 }, () => ({ mesh: createHurdleMesh(MAT_WIDTH_M), inUse: false }));
 
-    // 4. Squat Laser Gate Pool (3 slots from squat_gate.usdz) + Squat Depth Bar Pillars
     const squatLabelTex = this._makeTextBadgeTexture('SQUAT DOWN', '#ff2bd6', 'rgba(18, 6, 34, 0.92)');
     const squatGatePool = [];
     for (let i = 0; i < 3; i++) {
@@ -1784,7 +1732,6 @@ export class CardioDashXRRunner {
         });
       }
 
-      // Glowing magenta laser bar cue (always shown cleanly alongside squat_gate.usdz or fallback)
       const laserBeam = new THREE.Mesh(
         new THREE.PlaneGeometry(1.74, modelWrap ? 0.12 : 0.38),
         new THREE.MeshBasicMaterial({
@@ -1811,7 +1758,6 @@ export class CardioDashXRRunner {
       squatGatePool.push({ mesh: sg, modelWrap, laserBeam, banner, inUse: false });
     }
 
-    // Dual Squat Depth Bar Pillars flanking player mat
     const depthBars = [];
     [-0.88, 0.88].forEach((px) => {
       const frame = new THREE.Mesh(
@@ -1823,7 +1769,7 @@ export class CardioDashXRRunner {
       this.worldGroup.add(frame);
 
       const fillGeo = new THREE.BoxGeometry(0.044, 1.0, 0.044);
-      fillGeo.translate(0, 0.5, 0); // scale upward from bottom
+      fillGeo.translate(0, 0.5, 0);
       const fillMat = new THREE.MeshBasicMaterial({ color: 0x39ff14 });
       const fill = new THREE.Mesh(fillGeo, fillMat);
       fill.position.set(px, 0.02, -0.35);
@@ -1833,7 +1779,6 @@ export class CardioDashXRRunner {
       depthBars.push({ frame, fill, fillMat });
     });
 
-    // 5. Stationary Turbo Lunge Pad Group at z = -0.58m (from lunge_pad.usdz)
     const lungePadGroup = new THREE.Group();
     let lungePadMats = [];
     if (this.loadedUsdzTemplates.lungePad) {
@@ -1888,7 +1833,6 @@ export class CardioDashXRRunner {
     lungePadGroup.visible = false;
     this.worldGroup.add(lungePadGroup);
 
-    // 6. Pooled Particle Burst Meshes (48 slots)
     const particlePool = [];
     const pGeo = new THREE.BoxGeometry(0.038, 0.038, 0.038);
     for (let i = 0; i < 48; i++) {
@@ -1899,7 +1843,6 @@ export class CardioDashXRRunner {
       particlePool.push({ mesh: pm, mat: pMat, active: false, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.6 });
     }
 
-    // 7. Warning Beacons Pool inside Distant Portal (3 lanes)
     const warnBeacons = LANE_X_METERS.map((lx) => {
       const wm = new THREE.Mesh(
         new THREE.OctahedronGeometry(0.14, 0),
@@ -1981,27 +1924,51 @@ export class CardioDashXRRunner {
     this.rightFootRing = buildRing('R', 0xff2bd6, '#ff2bd6');
   }
 
-  _buildFloatingHudAndSummary() {
+  _buildFloatingHudAndLobby() {
     const THREE = this.THREE;
 
-    // Floating Holographic HUD Panel (z = -2.6m, y = 1.65m)
+    // 1. Compact Floating 3D Lobby & Camera Mirror Panel (1.38m x 0.92m at y=1.28, z=-1.55)
+    const lobbyCanvas = document.createElement('canvas');
+    lobbyCanvas.width = 1152;
+    lobbyCanvas.height = 768;
+    const lobbyTex = new THREE.CanvasTexture(lobbyCanvas);
+    lobbyTex.colorSpace = THREE.SRGBColorSpace;
+    this._disposables.push(lobbyTex);
+
+    const lobbyMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.38, 0.92),
+      new THREE.MeshBasicMaterial({ map: lobbyTex, transparent: true, side: THREE.DoubleSide })
+    );
+    lobbyMesh.position.set(0, 1.28, -1.55);
+    this.worldGroup.add(lobbyMesh);
+
+    this.lobbyPanel = {
+      canvas: lobbyCanvas,
+      ctx: lobbyCanvas.getContext('2d'),
+      tex: lobbyTex,
+      mesh: lobbyMesh,
+      hitboxes: [],
+    };
+
+    // 2. Active-Play Overhead HUD Panel (y=1.72, z=-2.65)
     const hudCanvas = document.createElement('canvas');
     hudCanvas.width = 1024;
-    hudCanvas.height = 256;
+    hudCanvas.height = 224;
     const hudTex = new THREE.CanvasTexture(hudCanvas);
     hudTex.colorSpace = THREE.SRGBColorSpace;
     this._disposables.push(hudTex);
 
     const hudMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.45, 0.36),
+      new THREE.PlaneGeometry(1.45, 0.32),
       new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, side: THREE.DoubleSide })
     );
-    hudMesh.position.set(0, 1.65, -2.6);
+    hudMesh.position.set(0, 1.72, -2.65);
+    hudMesh.visible = false;
     this.worldGroup.add(hudMesh);
 
     this.hudBoard = { canvas: hudCanvas, ctx: hudCanvas.getContext('2d'), tex: hudTex, mesh: hudMesh };
 
-    // 3D End-of-Session Summary Board
+    // 3. Session Summary Board
     const sumCanvas = document.createElement('canvas');
     sumCanvas.width = 1024;
     sumCanvas.height = 768;
@@ -2010,10 +1977,10 @@ export class CardioDashXRRunner {
     this._disposables.push(sumTex);
 
     const sumMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(1.5, 1.12),
+      new THREE.PlaneGeometry(1.48, 1.11),
       new THREE.MeshBasicMaterial({ map: sumTex, transparent: true, side: THREE.DoubleSide })
     );
-    sumMesh.position.set(0, 1.38, -2.1);
+    sumMesh.position.set(0, 1.44, -2.15);
     sumMesh.visible = false;
     this.worldGroup.add(sumMesh);
 
@@ -2086,6 +2053,241 @@ export class CardioDashXRRunner {
     return leftUp && rightUp;
   }
 
+  _raycastPanelFromRay(origin, direction) {
+    if (!this.lobbyPanel || !this.lobbyPanel.mesh.visible || !this._raycaster) return null;
+    this._raycaster.set(origin, direction);
+    const hits = this._raycaster.intersectObject(this.lobbyPanel.mesh, false);
+    if (!hits || hits.length === 0 || !hits[0].uv) return null;
+    const hit = hits[0];
+    const px = hit.uv.x * this.lobbyPanel.canvas.width;
+    const py = (1 - hit.uv.y) * this.lobbyPanel.canvas.height;
+    let matchedId = null;
+    for (const box of this.lobbyPanel.hitboxes) {
+      if (px >= box.x && px <= box.x + box.w && py >= box.y && py <= box.y + box.h) {
+        matchedId = box.id;
+        break;
+      }
+    }
+    return { point: hit.point, hitId: matchedId };
+  }
+
+  _updateXrRayHover() {
+    const panelVisible = Boolean(this.lobbyPanel && this.lobbyPanel.mesh.visible);
+    if (!panelVisible) {
+      this._hoveredHitId = null;
+      if (this._pointerReticle) this._pointerReticle.visible = false;
+      this._xrControllers.forEach(({ line }) => {
+        if (line) line.visible = false;
+      });
+      return;
+    }
+
+    if (this.sessionMode === 'preview') return;
+
+    let bestHit = null;
+    for (const { ctrl, line } of this._xrControllers) {
+      if (!ctrl || !line) continue;
+      ctrl.updateMatrixWorld(true);
+      const origin = new this.THREE.Vector3().setFromMatrixPosition(ctrl.matrixWorld);
+      this._tempMatrix.identity().extractRotation(ctrl.matrixWorld);
+      const dir = new this.THREE.Vector3(0, 0, -1).applyMatrix4(this._tempMatrix).normalize();
+
+      const res = this._raycastPanelFromRay(origin, dir);
+      line.visible = dir.lengthSq() > 0.1;
+      if (res && !bestHit) {
+        bestHit = res;
+      }
+    }
+
+    const nextHover = bestHit?.hitId || null;
+    if (nextHover !== this._hoveredHitId) {
+      this._hoveredHitId = nextHover;
+      this._lastLobbySignature = '';
+    }
+    if (this._pointerReticle) {
+      if (bestHit?.point) {
+        this._pointerReticle.visible = true;
+        this._pointerReticle.position.copy(bestHit.point);
+      } else {
+        this._pointerReticle.visible = false;
+      }
+    }
+  }
+
+  _handlePreviewPointerMove(e) {
+    if (!this.lobbyPanel || !this.lobbyPanel.mesh.visible || !this._raycaster || !this.renderer) return;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    this._raycaster.setFromCamera({ x: ndcX, y: ndcY }, this.camera);
+    const hits = this._raycaster.intersectObject(this.lobbyPanel.mesh, false);
+    let nextHover = null;
+    if (hits.length > 0 && hits[0].uv) {
+      const px = hits[0].uv.x * this.lobbyPanel.canvas.width;
+      const py = (1 - hits[0].uv.y) * this.lobbyPanel.canvas.height;
+      for (const box of this.lobbyPanel.hitboxes) {
+        if (px >= box.x && px <= box.x + box.w && py >= box.y && py <= box.y + box.h) {
+          nextHover = box.id;
+          break;
+        }
+      }
+    }
+    if (nextHover !== this._hoveredHitId) {
+      this._hoveredHitId = nextHover;
+      this._lastLobbySignature = '';
+      this.renderer.domElement.style.cursor = nextHover ? 'pointer' : 'default';
+    }
+  }
+
+  _handlePreviewPointerDown(e) {
+    this._handlePreviewPointerMove(e);
+    if (this._hoveredHitId) {
+      this._executeLobbyAction(this._hoveredHitId);
+    }
+  }
+
+  _handleXrSelect(ev) {
+    if (this.lobbyPanel && this.lobbyPanel.mesh.visible) {
+      let clickedId = this._hoveredHitId;
+      if (ev?.target && this._raycaster && this._tempMatrix) {
+        for (const { ctrl } of this._xrControllers) {
+          if (!ctrl) continue;
+          ctrl.updateMatrixWorld(true);
+          const origin = new this.THREE.Vector3().setFromMatrixPosition(ctrl.matrixWorld);
+          this._tempMatrix.identity().extractRotation(ctrl.matrixWorld);
+          const dir = new this.THREE.Vector3(0, 0, -1).applyMatrix4(this._tempMatrix).normalize();
+          const res = this._raycastPanelFromRay(origin, dir);
+          if (res?.hitId) {
+            clickedId = res.hitId;
+            break;
+          }
+        }
+      }
+      if (clickedId) {
+        this._executeLobbyAction(clickedId);
+        return;
+      }
+    }
+
+    if (!this.state) return;
+    if (this.state.screen === 'ready') {
+      this._startFromLobby();
+    } else if (this.state.screen === 'ended') {
+      this._resetAndStart();
+    }
+  }
+
+  _executeLobbyAction(actionId) {
+    audioEngine.playClick();
+    if (actionId === 'start') {
+      if (this.state?.screen === 'ended') {
+        this._resetAndStart();
+      } else if (this.paused) {
+        this.paused = false;
+        this._lastLobbySignature = '';
+      } else {
+        this._startFromLobby();
+      }
+      return;
+    }
+    if (actionId === 'toggleMirror') {
+      this.settingsExpanded = false;
+      this.lobbyView = this.lobbyView === 'qr' ? 'mirror' : 'qr';
+      this._lastLobbySignature = '';
+      return;
+    }
+    if (actionId === 'recenter') {
+      this.recenterWorldToPlayer(true);
+      return;
+    }
+    if (actionId === 'exit') {
+      this.endXrSession();
+      return;
+    }
+    if (actionId === 'toggleSettings') {
+      this.settingsExpanded = !this.settingsExpanded;
+      this._lastLobbySignature = '';
+      return;
+    }
+    if (actionId === 'snapCalib') {
+      trackerLink.setTrackerProfile({ corridorWidthFt: this.matlessCalib.widthFt });
+      trackerLink.sendCommand('calibStance', { corridorWidthFt: this.matlessCalib.widthFt });
+      const headLocal = this._getLocalHeadPosition();
+      if (headLocal.y > 0.8 && headLocal.y < 2.2) {
+        this.standingHeadY = headLocal.y;
+        this.matlessCalib.standingHeadY = headLocal.y;
+        this._saveMatlessCalib(true);
+      }
+      this.voice.speak('Pose baseline snapped.');
+      this._lastLobbySignature = '';
+      return;
+    }
+    if (actionId === 'width-') this._adjustWidthFt(-0.25);
+    else if (actionId === 'width+') this._adjustWidthFt(0.25);
+    else if (actionId === 'speed-') {
+      this.settings.speedMultiplier = Math.max(0.5, Math.round((this.settings.speedMultiplier - 0.1) * 10) / 10);
+      this._lastLobbySignature = '';
+    } else if (actionId === 'speed+') {
+      this.settings.speedMultiplier = Math.min(1.8, Math.round((this.settings.speedMultiplier + 0.1) * 10) / 10);
+      this._lastLobbySignature = '';
+    } else if (actionId === 'hurdleToggle') {
+      this.settings.hurdleStyle = this.settings.hurdleStyle === 'jump' ? 'high_knee' : 'jump';
+      this._lastLobbySignature = '';
+    } else if (actionId === 'nudgeX-') this._applySoloNudge(-0.05, 0, 0);
+    else if (actionId === 'nudgeX+') this._applySoloNudge(0.05, 0, 0);
+    else if (actionId === 'nudgeZ-') this._applySoloNudge(0, -0.05, 0);
+    else if (actionId === 'nudgeZ+') this._applySoloNudge(0, 0.05, 0);
+    else if (actionId === 'nudgeReset') {
+      this.matlessCalib = this._defaultMatlessCalib();
+      this._saveMatlessCalib(false);
+      this._applyMatlessLayout();
+      this.recenterWorldToPlayer(true);
+      this._lastLobbySignature = '';
+    }
+  }
+
+  _startFromLobby() {
+    if (!this.state) return;
+    if (this.summaryBoard) this.summaryBoard.mesh.visible = false;
+    const headLocal = this._getLocalHeadPosition();
+    if (headLocal.y > 0.8 && headLocal.y < 2.2) {
+      this.standingHeadY = headLocal.y;
+      this.matlessCalib.standingHeadY = headLocal.y;
+      this._saveMatlessCalib(true);
+    }
+    this.recenterWorldToPlayer(false);
+    this._applyMatlessLayout();
+    trackerLink.setTrackerProfile({ corridorWidthFt: this.matlessCalib.widthFt });
+    if (trackerLink.isConnected()) {
+      trackerLink.sendCommand('calibStance', { corridorWidthFt: this.matlessCalib.widthFt });
+    }
+    this.paused = false;
+    this.settingsExpanded = false;
+    this._startCountdown();
+  }
+
+  _adjustWidthFt(delta) {
+    const next = Math.max(
+      MIN_CORRIDOR_WIDTH_FT,
+      Math.min(MAX_CORRIDOR_WIDTH_FT, Math.round((this.matlessCalib.widthFt + delta) * 4) / 4)
+    );
+    this.matlessCalib.widthFt = next;
+    this._saveMatlessCalib(true);
+    this._applyMatlessLayout();
+    trackerLink.setTrackerProfile({ corridorWidthFt: next });
+    trackerLink.sendCommand('settings', { corridorWidthFt: next });
+    this._lastLobbySignature = '';
+  }
+
+  _applySoloNudge(dx, dz, dyaw) {
+    this.matlessCalib.nudgeX = Math.max(-0.8, Math.min(0.8, (this.matlessCalib.nudgeX || 0) + dx));
+    this.matlessCalib.nudgeZ = Math.max(-0.8, Math.min(0.8, (this.matlessCalib.nudgeZ || 0) + dz));
+    this.matlessCalib.yawTrimRad = Math.max(-0.6, Math.min(0.6, (this.matlessCalib.yawTrimRad || 0) + dyaw));
+    this._saveMatlessCalib(true);
+    this._applyAnchorAndNudge();
+    this._lastLobbySignature = '';
+  }
+
   _acquirePoolSlot(poolArr) {
     for (const item of poolArr) {
       if (!item.inUse) {
@@ -2125,7 +2327,6 @@ export class CardioDashXRRunner {
   }
 
   _resetState() {
-    // Release any active pool items
     if (this.pools.trains) this.pools.trains.forEach((s) => this._releasePoolSlot(s));
     if (this.pools.coins) this.pools.coins.forEach((s) => this._releasePoolSlot(s));
     if (this.pools.singleHurdles) this.pools.singleHurdles.forEach((s) => this._releasePoolSlot(s));
@@ -2134,28 +2335,24 @@ export class CardioDashXRRunner {
     if (this.pools.warnBeacons) this.pools.warnBeacons.forEach((w) => (w.visible = false));
     if (this.pools.lungePad) this.pools.lungePad.group.visible = false;
     if (this.pools.depthBars) this.pools.depthBars.forEach((b) => { b.frame.visible = false; b.fill.visible = false; });
-    if (this.calibRig) this.calibRig.group.visible = false;
-    const calibBar = this.root.querySelector('#xrCalibOverlayBar');
-    if (calibBar) calibBar.hidden = true;
+    if (this.summaryBoard) this.summaryBoard.mesh.visible = false;
 
     this.paused = false;
-    this.calibSamples = [];
-    this.calibTimer = 0;
-    this.calibVoiceCue = 4;
-    this.calibPhoneWaitTimer = 0;
+    this.settingsExpanded = false;
     this._phoneEverConnected = trackerLink.isConnected();
     this._phoneWasLive = trackerLink.isPoseLive(1500);
     this._phoneFallbackAnnounced = false;
+    this._lastLobbySignature = '';
 
     this.state = {
-      screen: 'ready', // 'ready' | 'calib_flow' | 'calibrating' | 'countdown' | 'playing' | 'ended'
+      screen: 'ready', // 'ready' | 'countdown' | 'playing' | 'ended'
       countdownTimer: 3.0,
       lastCountdownInt: 4,
       timeRemaining: this.settings.sessionDurationSec,
       score: 0,
       combo: 1,
       bestCombo: 1,
-      bannerMsg: 'STAND ON GREEN LINE & PINCH / TAP START',
+      bannerMsg: 'READY TO PLAY',
 
       phaseId: 'cardioWave',
       phaseTimer: 0,
@@ -2169,7 +2366,6 @@ export class CardioDashXRRunner {
       loopSpeedBonus: 1.0,
       recoverySlowTimer: 0,
 
-      // Telemetry
       coinsSpawned: 0,
       coinsCollected: 0,
       trainsSpawned: 0,
@@ -2189,7 +2385,6 @@ export class CardioDashXRRunner {
       lateralMeters: 0,
       prevX: null,
 
-      // Active entity wrappers
       warnings: [],
       trains: [],
       coins: [],
@@ -2200,333 +2395,12 @@ export class CardioDashXRRunner {
     };
 
     this._applyMatlessLayout();
-    this._redrawHud({
-      l: [0.35, 0.9],
-      r: [0.65, 0.9],
-      bodyX: 0,
-      headDropM: 0,
-      phoneLive: trackerLink.isPoseLive(1500),
-    });
+    this._redrawLobbyPanel(performance.now());
   }
 
   _resetAndStart() {
     this._resetState();
-    this.startSoloCalibrationFlow(true);
-  }
-
-  startSoloCalibrationFlow(skipIfSaved = false) {
-    if (!this.state) return;
-    if (skipIfSaved && this.matlessCalib.calibrated) {
-      this.recenterWorldToPlayer(false);
-      this._applyMatlessLayout();
-      this._startCalibration();
-      return;
-    }
-
-    this._clearPhaseEntities();
-    if (this.summaryBoard) this.summaryBoard.mesh.visible = false;
-
-    this.state.screen = 'calib_flow';
-    this.calibStep = 1;
-    this.dwellProgress = 0;
-    this._dwellLastHead = null;
-    this._calibInputCooldown = 0.35;
-    this.recenterWorldToPlayer(false);
-    this._applyMatlessLayout();
-
-    if (this.calibRig) this.calibRig.group.visible = true;
-    const calibBar = this.root.querySelector('#xrCalibOverlayBar');
-    if (calibBar) calibBar.hidden = false;
-
-    this.state.bannerMsg = 'STEP 1/3 · LOCK CENTER & YAW';
-    this._redrawDwellRing(0);
-    this.voice.speak('Step 1. Face your tripod phone and pinch, pull trigger, or hold gaze steady to lock center.');
-    this._startVoiceCommands();
-  }
-
-  _confirmCalibrationStep() {
-    if (!this.state || this.state.screen !== 'calib_flow') return;
-    audioEngine.playClick();
-    this.dwellProgress = 0;
-    this._calibInputCooldown = 0.35;
-
-    if (this.calibStep === 1) {
-      this.recenterWorldToPlayer(false);
-      this.calibStep = 2;
-      this.state.bannerMsg = `STEP 2/3 · CORRIDOR ${this.matlessCalib.widthFt.toFixed(1)} FT`;
-      this._redrawDwellRing(0);
-      this.voice.speak(`Step 2. Width ${this.matlessCalib.widthFt.toFixed(1)} feet. Adjust width or confirm.`);
-      return;
-    }
-
-    if (this.calibStep === 2) {
-      this.calibStep = 3;
-      this.state.bannerMsg = 'STEP 3/3 · SOLO NUDGE & SAVE';
-      this._redrawDwellRing(0);
-      this.voice.speak('Step 3. Nudge floor anchor if needed, or confirm to save.');
-      return;
-    }
-
-    this._finishSoloCalibAndStartStance();
-  }
-
-  _adjustWidthFt(delta) {
-    const next = Math.max(
-      MIN_CORRIDOR_WIDTH_FT,
-      Math.min(MAX_CORRIDOR_WIDTH_FT, Math.round((this.matlessCalib.widthFt + delta) * 4) / 4)
-    );
-    this.matlessCalib.widthFt = next;
-    this.dwellProgress = 0;
-    this._applyMatlessLayout();
-    trackerLink.setTrackerProfile({ corridorWidthFt: next });
-    trackerLink.sendCommand('settings', { corridorWidthFt: next });
-    if (this.state && this.state.screen === 'calib_flow') {
-      this.state.bannerMsg = `CORRIDOR ${next.toFixed(2)} FT (${(next / 3).toFixed(2)} FT/LANE)`;
-      this._redrawDwellRing(0);
-    }
-    audioEngine.playClick();
-  }
-
-  _applySoloNudge(dx, dz, dyaw) {
-    this.matlessCalib.nudgeX = Math.max(-0.8, Math.min(0.8, (this.matlessCalib.nudgeX || 0) + dx));
-    this.matlessCalib.nudgeZ = Math.max(-0.8, Math.min(0.8, (this.matlessCalib.nudgeZ || 0) + dz));
-    this.matlessCalib.yawTrimRad = Math.max(-0.6, Math.min(0.6, (this.matlessCalib.yawTrimRad || 0) + dyaw));
-    this.dwellProgress = 0;
-    this._applyAnchorAndNudge();
-    if (this.state && this.state.screen === 'calib_flow') {
-      this._redrawDwellRing(0);
-    }
-    audioEngine.playClick();
-  }
-
-  _finishSoloCalibAndStartStance() {
-    this._saveMatlessCalib(true);
-    if (this.calibRig) this.calibRig.group.visible = false;
-    const calibBar = this.root.querySelector('#xrCalibOverlayBar');
-    if (calibBar) calibBar.hidden = true;
-    const infoEl = this.root.querySelector('#xrMatlessSavedInfo');
-    if (infoEl) {
-      infoEl.textContent = `Saved solo anchor: ${this.matlessCalib.widthFt.toFixed(1)} ft wide (${(this.matlessCalib.widthFt / 3).toFixed(2)} ft/lane) · Solo Calibration Ready`;
-    }
-    this._startCalibration();
-  }
-
-  _redrawDwellRing(dt) {
-    if (!this.calibRig || !this.calibRig.group.visible) return;
-    const head = this._getLocalHeadPosition();
-    if (dt > 0) {
-      if (this._calibInputCooldown > 0) this._calibInputCooldown = Math.max(0, this._calibInputCooldown - dt);
-      let moved = false;
-      if (this._dwellLastHead) {
-        const moveDist = Math.hypot(head.x - this._dwellLastHead.x, head.z - this._dwellLastHead.z);
-        if (moveDist > 0.035) moved = true;
-      }
-      this._dwellLastHead = { x: head.x, y: head.y, z: head.z };
-
-      if (moved) {
-        this.dwellProgress = Math.max(0, this.dwellProgress - dt * 1.8);
-      } else if (this._calibInputCooldown <= 0) {
-        const holdSec = this.calibStep === 3 ? 3.5 : 2.3;
-        this.dwellProgress = Math.min(1, this.dwellProgress + dt / holdSec);
-        if (this.dwellProgress >= 1) {
-          this._confirmCalibrationStep();
-          return;
-        }
-      }
-    }
-
-    const pctQuant = Math.round(this.dwellProgress * 24);
-    const sig = `${this.calibStep}|${this.matlessCalib.widthFt.toFixed(2)}|${this.matlessCalib.nudgeX.toFixed(2)}|${this.matlessCalib.nudgeZ.toFixed(2)}|${this.matlessCalib.yawTrimRad.toFixed(2)}|${pctQuant}`;
-    if (sig === this._lastDwellSignature) return;
-    this._lastDwellSignature = sig;
-
-    const { panelCanvas: c, panelCtx: ctx, panelTex: tex } = this.calibRig;
-    ctx.clearRect(0, 0, c.width, c.height);
-    ctx.fillStyle = 'rgba(4, 8, 18, 0.92)';
-    ctx.fillRect(0, 0, c.width, c.height);
-    ctx.strokeStyle = '#00f5ff';
-    ctx.lineWidth = 8;
-    ctx.strokeRect(6, 6, c.width - 12, c.height - 12);
-
-    const titles = {
-      1: 'STEP 1/3 · CENTER & YAW LOCK',
-      2: 'STEP 2/3 · VIRTUAL LANE RULER',
-      3: 'STEP 3/3 · SOLO NUDGE & SAVE',
-    };
-    const hints = {
-      1: 'Face tripod phone (4 ft tick). Hold still or pinch/trigger/say "Confirm".',
-      2: `Width: ${this.matlessCalib.widthFt.toFixed(2)} ft (${(this.matlessCalib.widthFt / 3).toFixed(2)} ft/lane). Stick L/R or say "Wider/Narrower".`,
-      3: `Nudge X ${this.matlessCalib.nudgeX.toFixed(2)}m · Z ${this.matlessCalib.nudgeZ.toFixed(2)}m · Yaw ${Math.round((this.matlessCalib.yawTrimRad * 180) / Math.PI)}°`,
-    };
-
-    ctx.fillStyle = '#00f5ff';
-    ctx.font = '700 42px Outfit, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(titles[this.calibStep], 44, 78);
-
-    ctx.fillStyle = '#f5f8ff';
-    ctx.font = '600 28px Plus Jakarta Sans, sans-serif';
-    ctx.fillText(hints[this.calibStep], 44, 152, c.width - 260);
-
-    ctx.fillStyle = '#ffd500';
-    ctx.font = '600 24px "JetBrains Mono", monospace';
-    ctx.fillText('Voice: "Confirm" · "Wider" · "Narrower" · "Save"', 44, 232);
-    ctx.fillStyle = '#a8b4c8';
-    ctx.fillText('Hold steady to auto-fill Dwell-Ring or press Trigger / Pinch', 44, 286);
-
-    // 3D Dwell-Ring Progress Arc on the right side
-    const cx = c.width - 126;
-    const cy = c.height / 2;
-    const radius = 78;
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
-    ctx.lineWidth = 16;
-    ctx.stroke();
-
-    if (this.dwellProgress > 0.01) {
-      ctx.beginPath();
-      ctx.arc(cx, cy, radius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * this.dwellProgress);
-      ctx.strokeStyle = '#39ff14';
-      ctx.lineWidth = 16;
-      ctx.stroke();
-    }
-
-    ctx.fillStyle = '#39ff14';
-    ctx.font = '700 32px "JetBrains Mono", monospace';
-    ctx.textAlign = 'center';
-    ctx.fillText(`${Math.round(this.dwellProgress * 100)}%`, cx, cy);
-
-    tex.needsUpdate = true;
-  }
-
-  _startVoiceCommands() {
-    if (this._speechShouldRun) return;
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRec) return;
-    this._speechShouldRun = true;
-    try {
-      const rec = new SpeechRec();
-      rec.continuous = true;
-      rec.interimResults = false;
-      rec.lang = 'en-US';
-      rec.onresult = (ev) => {
-        const res = ev.results?.[ev.results.length - 1];
-        const txt = String(res?.[0]?.transcript || '').trim().toLowerCase();
-        if (!txt) return;
-        if (txt.includes('recenter') || txt.includes('center')) {
-          this.recenterWorldToPlayer(true);
-          return;
-        }
-        if (this.state?.screen === 'calib_flow') {
-          if (txt.includes('confirm') || txt.includes('lock') || txt.includes('next') || txt.includes('done') || txt.includes('save')) {
-            this._confirmCalibrationStep();
-          } else if (txt.includes('wider') || txt.includes('bigger')) {
-            this._adjustWidthFt(0.25);
-          } else if (txt.includes('narrow') || txt.includes('smaller')) {
-            this._adjustWidthFt(-0.25);
-          } else if (txt.includes('left')) {
-            this._applySoloNudge(-0.05, 0, 0);
-          } else if (txt.includes('right')) {
-            this._applySoloNudge(0.05, 0, 0);
-          } else if (txt.includes('forward')) {
-            this._applySoloNudge(0, -0.05, 0);
-          } else if (txt.includes('back')) {
-            this._applySoloNudge(0, 0.05, 0);
-          }
-        } else if (txt.includes('pause')) {
-          this.paused = true;
-        } else if (txt.includes('resume') || txt.includes('start')) {
-          if (this.state?.screen === 'ready') this.startSoloCalibrationFlow(true);
-          else this.paused = false;
-        }
-      };
-      rec.onend = () => {
-        if (this._speechShouldRun && this.xrSession) {
-          try {
-            rec.start();
-          } catch {
-            // Ignore restart race
-          }
-        }
-      };
-      rec.onerror = () => {
-        // Silent ignore when mic denied or unsupported
-      };
-      rec.start();
-      this._speechRec = rec;
-    } catch {
-      this._speechShouldRun = false;
-    }
-  }
-
-  _stopVoiceCommands() {
-    this._speechShouldRun = false;
-    if (this._speechRec) {
-      try {
-        this._speechRec.onend = null;
-        this._speechRec.stop();
-      } catch {
-        // Ignore
-      }
-      this._speechRec = null;
-    }
-  }
-
-  _pollXrGamepads(dt) {
-    if (!this.xrSession || !this.xrSession.inputSources || !this.state) return;
-    for (const src of this.xrSession.inputSources) {
-      const gp = src.gamepad;
-      if (!gp) continue;
-      const handed = src.handedness || 'none';
-      const prev = this._gamepadPrevButtons.get(handed) || [];
-      const btns = gp.buttons || [];
-      const justPressed = (idx) => Boolean(btns[idx]?.pressed && !prev[idx]);
-
-      if (this.state.screen === 'calib_flow') {
-        const axX = Math.abs(gp.axes?.[2] ?? 0) > 0.35 ? gp.axes[2] : Math.abs(gp.axes?.[0] ?? 0) > 0.35 ? gp.axes[0] : 0;
-        const axY = Math.abs(gp.axes?.[3] ?? 0) > 0.35 ? gp.axes[3] : Math.abs(gp.axes?.[1] ?? 0) > 0.35 ? gp.axes[1] : 0;
-        if (this.calibStep === 2 && Math.abs(axX) > 0.45 && this._calibInputCooldown <= 0) {
-          this._adjustWidthFt(axX > 0 ? 0.25 : -0.25);
-          this._calibInputCooldown = 0.28;
-        } else if (this.calibStep === 3) {
-          if (handed === 'right' && Math.abs(axX) > 0.4) {
-            this._applySoloNudge(0, 0, -axX * dt * 0.45);
-          } else if (Math.abs(axX) > 0.4 || Math.abs(axY) > 0.4) {
-            this._applySoloNudge(axX * dt * 0.35, axY * dt * 0.35, 0);
-          }
-        }
-        if (justPressed(4) || justPressed(5)) {
-          this._confirmCalibrationStep();
-        }
-      } else if (this.state.screen === 'playing') {
-        // B/Y (btn 5) or Thumbstick press (btn 3) = 1-button Recenter
-        if (justPressed(5) || justPressed(3)) {
-          this.recenterWorldToPlayer(true);
-        }
-      }
-
-      this._gamepadPrevButtons.set(
-        handed,
-        btns.map((b) => Boolean(b?.pressed))
-      );
-    }
-  }
-
-  _startCalibration() {
-    this.state.screen = 'calibrating';
-    this.calibSamples = [];
-    this.calibTimer = 0;
-    this.calibVoiceCue = 4;
-    this.calibPhoneWaitTimer = 0;
-    this.state.bannerMsg = 'STAND TALL... 3 (NEUTRAL STANCE)';
-    trackerLink.setTrackerProfile({ corridorWidthFt: this.matlessCalib.widthFt });
-    if (trackerLink.isConnected()) {
-      trackerLink.sendCommand('calibStance', { corridorWidthFt: this.matlessCalib.widthFt });
-    }
-    this.calibVoiceCue = 3;
-    this.voice.speak('Stand tall... 3');
+    this._startFromLobby();
   }
 
   _startCountdown() {
@@ -2632,7 +2506,6 @@ export class CardioDashXRRunner {
   }
 
   _resolveInputs(dt) {
-    // Update desktop preview keyboard helpers
     if (this.kbState.jumpTimer > 0) this.kbState.jumpTimer = Math.max(0, this.kbState.jumpTimer - dt);
     if (this.kbState.lungeTimer > 0) this.kbState.lungeTimer = Math.max(0, this.kbState.lungeTimer - dt);
     if (this.keysHeld.has('ArrowDown') || this.keysHeld.has('KeyS')) {
@@ -2693,7 +2566,6 @@ export class CardioDashXRRunner {
       };
     }
 
-    // Automatic Headset-Only / >1.5s Disconnect Fallback / Desktop Preview
     const previewOffsetX = this.sessionMode === 'preview' ? this._getLaneX(this.kbState.lane) : headLocal.x;
     const clampedBodyX = Math.max(-matW / 2, Math.min(matW / 2, previewOffsetX));
     const normX = clampedBodyX / matW + 0.5;
@@ -2726,6 +2598,32 @@ export class CardioDashXRRunner {
       headZ_m: strideZ,
       armsUp: this._areXrHandsOrControllersRaisedOverhead(this.camera.position.y),
     };
+  }
+
+  _pollXrGamepads() {
+    if (!this.xrSession || !this.xrSession.inputSources || !this.state) return;
+    for (const src of this.xrSession.inputSources) {
+      const gp = src.gamepad;
+      if (!gp) continue;
+      const handed = src.handedness || 'none';
+      const prev = this._gamepadPrevButtons.get(handed) || [];
+      const btns = gp.buttons || [];
+      const justPressed = (idx) => Boolean(btns[idx]?.pressed && !prev[idx]);
+
+      if (this.state.screen === 'playing') {
+        if (justPressed(5)) {
+          this.paused = !this.paused;
+          this._lastLobbySignature = '';
+        } else if (justPressed(3)) {
+          this.recenterWorldToPlayer(true);
+        }
+      }
+
+      this._gamepadPrevButtons.set(
+        handed,
+        btns.map((b) => Boolean(b?.pressed))
+      );
+    }
   }
 
   _laneFromMetersX(xm) {
@@ -2847,14 +2745,27 @@ export class CardioDashXRRunner {
     const dt = Math.min(0.05, Math.max(0.001, (nowMs - this._lastFrameMs) / 1000));
     this._lastFrameMs = nowMs;
 
-    const input = this._resolveInputs(dt);
-    this._pollXrGamepads(dt);
+    // Auto-anchor runway straight ahead on local-floor once first valid XR camera frame arrives
+    if (this._pendingAutoAnchor && this.renderer && this.renderer.xr.isPresenting) {
+      const xrCam = this.renderer.xr.getCamera();
+      if (xrCam) {
+        xrCam.getWorldPosition(this._vecA);
+        if (this._vecA.lengthSq() > 0.0001) {
+          this.recenterWorldToPlayer(false);
+          if (this._vecA.y > 0.8 && this._vecA.y < 2.2 && !this.matlessCalib.calibrated) {
+            this.standingHeadY = this._vecA.y;
+          }
+          this._pendingAutoAnchor = false;
+        }
+      }
+    }
 
-    // Move live 3D holographic foot rings on the real floor
+    const input = this._resolveInputs(dt);
+    this._pollXrGamepads();
+
     this.leftFootRing.position.set(input.leftX_m, 0.015, input.leftZ_m);
     this.rightFootRing.position.set(input.rightX_m, 0.015, input.rightZ_m);
 
-    // Update particles
     for (const p of this.pools.particles) {
       if (!p.active) continue;
       p.life -= dt;
@@ -2874,7 +2785,6 @@ export class CardioDashXRRunner {
       this._updateState(dt, input, nowMs);
     }
 
-    // Stream 2 Hz stats back to paired tripod phone
     if (trackerLink.isConnected() && nowMs - this._lastStatsMs >= 500 && this.state) {
       this._lastStatsMs = nowMs;
       const mins = Math.floor(this.state.timeRemaining / 60);
@@ -2889,58 +2799,243 @@ export class CardioDashXRRunner {
       });
     }
 
+    this._syncPanelVisibility();
+    this._updateXrRayHover();
+    this._redrawLobbyPanel(nowMs);
     this._redrawHud(input);
     this.renderer.render(this.scene, this.camera);
   }
 
+  _syncPanelVisibility() {
+    if (!this.state || !this.lobbyPanel || !this.hudBoard) return;
+    const isLobbyActive = this.state.screen === 'ready' || this.state.screen === 'ended' || this.paused;
+    this.lobbyPanel.mesh.visible = isLobbyActive;
+    this.hudBoard.mesh.visible = this.state.screen === 'countdown' || this.state.screen === 'playing';
+    if (this.state.screen === 'ended' && this.summaryBoard) {
+      this.lobbyPanel.mesh.position.set(0, 0.72, -1.55);
+      this.summaryBoard.mesh.position.set(0, 1.62, -2.05);
+    } else {
+      this.lobbyPanel.mesh.position.set(0, 1.28, -1.55);
+    }
+  }
+
+  _redrawLobbyPanel(nowMs) {
+    if (!this.lobbyPanel || !this.lobbyPanel.mesh.visible || !this.state) return;
+
+    const snap = trackerLink.getStatusSnapshot();
+    const isMirrorLive = this.lobbyView === 'mirror' && !this.settingsExpanded;
+    if (isMirrorLive && nowMs - this._lastMirrorRedrawMs > 45) {
+      this._lastMirrorRedrawMs = nowMs;
+      this._lastLobbySignature = '';
+    }
+
+    const sig = `${this.state.screen}|${this.paused}|${this.lobbyView}|${this.settingsExpanded}|${this.assetsLoading}|${snap.roomCode}|${snap.connected}|${snap.rttMs}|${this._hoveredHitId}|${this.matlessCalib.widthFt}|${this.settings.speedMultiplier}|${this.settings.hurdleStyle}`;
+    if (sig === this._lastLobbySignature) return;
+    this._lastLobbySignature = sig;
+
+    const { canvas: c, ctx, tex } = this.lobbyPanel;
+    const W = c.width;
+    const H = c.height;
+    const hitboxes = [];
+    const drawBtn = (id, x, y, w, h, label, { bg = '#0b1222', border = '#00f5ff', textColor = '#f5f8ff', font = '700 28px Outfit, sans-serif' } = {}) => {
+      const hovered = this._hoveredHitId === id;
+      ctx.fillStyle = hovered ? border : bg;
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = hovered ? '#ffffff' : border;
+      ctx.lineWidth = hovered ? 5 : 3;
+      ctx.strokeRect(x, y, w, h);
+      ctx.fillStyle = hovered ? '#000000' : textColor;
+      ctx.font = font;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, x + w / 2, y + h / 2, w - 16);
+      hitboxes.push({ id, x, y, w, h });
+    };
+
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(4, 8, 18, 0.94)';
+    ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = '#00f5ff';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(4, 4, W - 8, H - 8);
+
+    // Header strip
+    ctx.fillStyle = '#00f5ff';
+    ctx.font = '700 34px Outfit, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(
+      this.paused ? 'PAUSED · NEON CARDIO DASH' : 'NEON CARDIO DASH · XR',
+      36,
+      54
+    );
+
+    if (this.assetsLoading) {
+      ctx.fillStyle = '#a8b4c8';
+      ctx.font = '600 22px "JetBrains Mono", monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText('Loading 3D assets...', W - 120, 54);
+    }
+
+    // Top-right Settings Gear Icon (collapsed by default)
+    drawBtn('toggleSettings', W - 96, 22, 68, 62, '⚙', {
+      bg: this.settingsExpanded ? '#00f5ff' : '#0b1222',
+      border: '#00f5ff',
+      textColor: this.settingsExpanded ? '#000000' : '#00f5ff',
+      font: '700 34px Outfit, sans-serif',
+    });
+
+    // Center Area
+    if (this.settingsExpanded) {
+      ctx.fillStyle = '#ffd500';
+      ctx.font = '700 28px Outfit, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('OPTIONAL RUNWAY & SPEED SETTINGS', 40, 140);
+
+      ctx.fillStyle = '#f5f8ff';
+      ctx.font = '600 26px "JetBrains Mono", monospace';
+      ctx.fillText(`Lane Width: ${this.matlessCalib.widthFt.toFixed(2)} ft`, 40, 224);
+      drawBtn('width-', 480, 194, 90, 58, '−', { border: '#00f5ff' });
+      drawBtn('width+', 590, 194, 90, 58, '+', { border: '#00f5ff' });
+
+      ctx.fillStyle = '#f5f8ff';
+      ctx.textAlign = 'left';
+      ctx.fillText(`Speed: ${this.settings.speedMultiplier.toFixed(1)}x`, 40, 306);
+      drawBtn('speed-', 480, 276, 90, 58, '−', { border: '#00f5ff' });
+      drawBtn('speed+', 590, 276, 90, 58, '+', { border: '#00f5ff' });
+
+      ctx.fillStyle = '#f5f8ff';
+      ctx.textAlign = 'left';
+      ctx.fillText('Hurdle Mode:', 40, 388);
+      drawBtn(
+        'hurdleToggle',
+        480,
+        358,
+        240,
+        58,
+        this.settings.hurdleStyle === 'high_knee' ? 'High-Knee' : 'Jump',
+        { border: '#39ff14', textColor: '#39ff14' }
+      );
+
+      ctx.fillStyle = '#f5f8ff';
+      ctx.textAlign = 'left';
+      ctx.fillText('Floor Nudge:', 40, 474);
+      drawBtn('nudgeX-', 340, 444, 96, 58, '← X', { border: '#a8b4c8' });
+      drawBtn('nudgeX+', 450, 444, 96, 58, 'X →', { border: '#a8b4c8' });
+      drawBtn('nudgeZ-', 560, 444, 96, 58, '↑ Z', { border: '#a8b4c8' });
+      drawBtn('nudgeZ+', 670, 444, 96, 58, 'Z ↓', { border: '#a8b4c8' });
+      drawBtn('nudgeReset', 784, 444, 150, 58, 'Reset', { border: '#ff3131', textColor: '#ff3131' });
+    } else if (this.lobbyView === 'mirror') {
+      // Live Phone Camera Mirror View + Snap Pose Calib
+      ctx.save();
+      ctx.translate(48, 124);
+      const mw = 640;
+      const mh = 374;
+      drawMirrorSkeletonOnCanvas(ctx, mw, mh, trackerLink.getLatestPose(), { showCameraBg: false });
+      ctx.strokeStyle = snap.connected ? '#39ff14' : '#76849b';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(0, 0, mw, mh);
+      ctx.restore();
+
+      ctx.fillStyle = snap.connected ? '#39ff14' : '#ffd500';
+      ctx.font = '700 28px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText(snap.connected ? 'PHONE MIRROR LIVE' : 'NO PHONE PAIRED', 726, 168);
+
+      ctx.fillStyle = '#a8b4c8';
+      ctx.font = '500 22px Plus Jakarta Sans, sans-serif';
+      ctx.fillText(
+        snap.connected ? `Ping: ${snap.rttMs ?? '--'} ms · Code ${snap.roomCode}` : 'Switch to QR view to pair phone,',
+        726,
+        220,
+        390
+      );
+      ctx.fillText(
+        snap.connected ? 'Verify ankles inside green line' : 'or tap Start Game for solo play.',
+        726,
+        256,
+        390
+      );
+
+      drawBtn('snapCalib', 726, 320, 360, 74, 'Snap Pose Calib', {
+        bg: '#0d2219',
+        border: '#39ff14',
+        textColor: '#39ff14',
+      });
+    } else {
+      // QR Pairing View
+      const qrBoxSize = 310;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(52, 146, qrBoxSize, qrBoxSize);
+      if (this._qrRenderedCode) {
+        ctx.drawImage(this._qrOffscreenCanvas, 62, 156, qrBoxSize - 20, qrBoxSize - 20);
+      }
+
+      ctx.fillStyle = '#a8b4c8';
+      ctx.font = '700 24px "JetBrains Mono", monospace';
+      ctx.textAlign = 'left';
+      ctx.fillText('SCAN QR ON TRIPOD PHONE', 406, 180);
+
+      ctx.fillStyle = '#00f5ff';
+      ctx.font = '700 76px "JetBrains Mono", monospace';
+      ctx.fillText(snap.roomCode || '----', 406, 266);
+
+      ctx.fillStyle = '#ffd500';
+      ctx.font = '600 26px "JetBrains Mono", monospace';
+      ctx.fillText(`Room: ${snap.peerId || 'weheal-....'}`, 406, 336);
+
+      ctx.fillStyle = snap.connected ? '#39ff14' : '#f5f8ff';
+      ctx.font = '600 24px Plus Jakarta Sans, sans-serif';
+      ctx.fillText(
+        snap.connected
+          ? `Phone Connected (${snap.rttMs ?? '--'} ms) — Switch to Mirror to check framing`
+          : 'Optional · Solo headset play works immediately without a phone.',
+        406,
+        406,
+        700
+      );
+    }
+
+    // Main Compact 4-Button Bottom Row
+    const startLabel =
+      this.state.screen === 'ended'
+        ? 'Play Again'
+        : this.paused
+          ? 'Resume'
+          : 'Start Game';
+    const mirrorLabel = this.lobbyView === 'qr' ? 'Phone Mirror' : 'Phone QR';
+
+    drawBtn('start', 36, H - 122, 264, 84, startLabel, {
+      bg: '#39ff14',
+      border: '#39ff14',
+      textColor: '#000000',
+      font: '700 32px Outfit, sans-serif',
+    });
+    drawBtn('toggleMirror', 320, H - 122, 286, 84, mirrorLabel, {
+      bg: '#091826',
+      border: '#00f5ff',
+      textColor: '#00f5ff',
+      font: '700 30px Outfit, sans-serif',
+    });
+    drawBtn('recenter', 626, H - 122, 240, 84, 'Recenter', {
+      bg: '#1c1606',
+      border: '#ffd500',
+      textColor: '#ffd500',
+      font: '700 30px Outfit, sans-serif',
+    });
+    drawBtn('exit', 886, H - 122, 230, 84, 'Exit', {
+      bg: '#210a0d',
+      border: '#ff3131',
+      textColor: '#ff3131',
+      font: '700 30px Outfit, sans-serif',
+    });
+
+    this.lobbyPanel.hitboxes = hitboxes;
+    tex.needsUpdate = true;
+  }
+
   _updateState(dt, input, nowMs) {
     const st = this.state;
-
-    if (st.screen === 'calib_flow') {
-      this._redrawDwellRing(dt);
-      return;
-    }
-
-    if (st.screen === 'calibrating') {
-      this.calibTimer += dt;
-      const headLocal = this._getLocalHeadPosition();
-      if (headLocal.y > 0.6 && headLocal.y < 2.3) {
-        this.calibSamples.push(headLocal.y);
-      }
-
-      if (this.calibTimer >= 1.0 && this.calibVoiceCue === 3) {
-        this.calibVoiceCue = 2;
-        st.bannerMsg = 'STAND TALL... 2 (HOLD STILL)';
-        audioEngine.playCountdown(false);
-        this.voice.speak('2');
-      } else if (this.calibTimer >= 2.0 && this.calibVoiceCue === 2) {
-        this.calibVoiceCue = 1;
-        st.bannerMsg = 'STAND TALL... 1 (LOCKING)';
-        audioEngine.playCountdown(false);
-        this.voice.speak('1');
-      }
-
-      if (this.calibTimer >= 2.9) {
-        const phoneNeedsWait =
-          trackerLink.isPoseLive(1500) &&
-          !trackerLink.getLatestPose()?.calibReady &&
-          this.calibPhoneWaitTimer < 2.2;
-        if (phoneNeedsWait) {
-          this.calibPhoneWaitTimer += dt;
-          st.bannerMsg = 'WAITING FOR PHONE BASELINE...';
-          return;
-        }
-        if (this.calibSamples.length > 0) {
-          this.standingHeadY = this.calibSamples.reduce((a, b) => a + b, 0) / this.calibSamples.length;
-          this.matlessCalib.standingHeadY = this.standingHeadY;
-          this._saveMatlessCalib(true);
-        }
-        audioEngine.playSuccess();
-        this.voice.speak('Locked!');
-        this._startCountdown();
-      }
-      return;
-    }
 
     if (st.screen === 'countdown') {
       st.countdownTimer -= dt;
@@ -2974,11 +3069,9 @@ export class CardioDashXRRunner {
     const hurdleSpeedM = 2.8 * pace;
     const coinSpeedM = 2.8 * pace;
 
-    // Scroll cyan & magenta track textures toward player (+Z / increasing v)
     if (this.textures.trackCyan) this.textures.trackCyan.offset.y += (trackSpeedM * dt) / 0.69;
     if (this.textures.trackMagenta) this.textures.trackMagenta.offset.y += (trackSpeedM * dt) / 0.69;
 
-    // Warnings -> Spawn 3D Trains
     for (let i = st.warnings.length - 1; i >= 0; i--) {
       const w = st.warnings[i];
       w.timer -= dt;
@@ -3000,7 +3093,6 @@ export class CardioDashXRRunner {
     const rightLane = this._laneFromMetersX(input.rightX_m);
     const playerJumping = input.headJumpM >= 0.12 || input.jumpLift >= 0.11;
 
-    // Coins
     for (let i = st.coins.length - 1; i >= 0; i--) {
       const c = st.coins[i];
       c.z += coinSpeedM * dt;
@@ -3021,7 +3113,6 @@ export class CardioDashXRRunner {
       }
     }
 
-    // Trains (oncoming along tracks at 4.6 m/s)
     for (let i = st.trains.length - 1; i >= 0; i--) {
       const t = st.trains[i];
       t.z += (t.isJackTrain ? 3.4 * pace : trainSpeedM) * dt;
@@ -3043,7 +3134,6 @@ export class CardioDashXRRunner {
       }
     }
 
-    // Hurdles
     const isHighKnee = this.settings.hurdleStyle === 'high_knee';
     for (let i = st.hurdles.length - 1; i >= 0; i--) {
       const h = st.hurdles[i];
@@ -3078,7 +3168,6 @@ export class CardioDashXRRunner {
       }
     }
 
-    // Phase-specific logic
     this._updateActivePhase(dt, pace, hurdleSpeedM, input);
 
     if (st.timeRemaining <= 0) {
@@ -3090,7 +3179,6 @@ export class CardioDashXRRunner {
     const st = this.state;
     st.phaseTimer += dt;
 
-    // Show vertical Squat Depth Bar pillars during squatGates
     const showDepthBars = st.phaseId === 'squatGates' || input.headDropM > 0.10;
     const depthRatio = Math.min(1, input.headDropM / 0.50);
     const depthHex = input.headDropM >= 0.45 ? 0xffd500 : input.headDropM >= 0.28 ? 0x00f5ff : 0x39ff14;
@@ -3179,12 +3267,8 @@ export class CardioDashXRRunner {
           st.setSpawnedCount += 1;
           st.squatsTotal += 1;
           const beamY = Math.max(1.05, Math.min(1.42, this.standingHeadY * 0.8));
-          if (slot.laserBeam) {
-            slot.laserBeam.position.y = beamY;
-          }
-          if (slot.modelWrap) {
-            slot.modelWrap.scale.y = Math.max(0.75, Math.min(1.15, beamY / 1.25));
-          }
+          if (slot.laserBeam) slot.laserBeam.position.y = beamY;
+          if (slot.modelWrap) slot.modelWrap.scale.y = Math.max(0.75, Math.min(1.15, beamY / 1.25));
           slot.banner.position.y = beamY + 0.44;
           slot.mesh.position.set(0, 0.002, -RUNWAY_LEN_M);
           st.squatGates.push({ slot, z: -RUNWAY_LEN_M, peakDropM: 0, resolved: false });
@@ -3259,7 +3343,6 @@ export class CardioDashXRRunner {
           else if (pad.spec.foot === 'right' && rOnPad && lBack) matched = true;
           else if (pad.spec.foot === 'either' && (lOnPad || rOnPad)) matched = true;
         } else {
-          // Headset-only: stepping forward into z < -0.35m in lane
           matched = Math.abs(input.bodyX_m - targetX) < 0.28 && input.headZ_m < -0.35;
         }
 
@@ -3333,7 +3416,6 @@ export class CardioDashXRRunner {
     const totalR = st.rightLungesCompleted;
     const symPct = totalL + totalR > 0 ? Math.round((1 - Math.abs(totalL - totalR) / (totalL + totalR)) * 100) : 100;
 
-    // Draw 3D Holographic End-of-Session Summary Board
     const { ctx, canvas, tex, mesh } = this.summaryBoard;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.fillStyle = 'rgba(4, 8, 18, 0.94)';
@@ -3370,27 +3452,22 @@ export class CardioDashXRRunner {
       ctx.fillText(val, canvas.width - 72, ry);
     });
 
-    ctx.fillStyle = '#ffd500';
-    ctx.font = '700 34px Outfit, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Pinch / Trigger or Press Start on Phone to Play Again', canvas.width / 2, canvas.height - 54);
-
     tex.needsUpdate = true;
     mesh.visible = true;
+    this._lastLobbySignature = '';
   }
 
   _redrawHud(input) {
-    if (!this.hudBoard || !this.state) return;
+    if (!this.hudBoard || !this.hudBoard.mesh.visible || !this.state) return;
     const st = this.state;
     const mins = Math.floor(st.timeRemaining / 60);
     const secs = Math.floor(st.timeRemaining % 60);
     const timerTxt = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-    const widthTxt = `${this.matlessCalib.widthFt.toFixed(1)} ft`;
     const phoneStatus = input.phoneLive
-      ? `4ft Rear Phone: LIVE${trackerLink.rttMs ? ` ${trackerLink.rttMs}ms` : ''} · ${widthTxt}`
+      ? `PHONE LIVE ${trackerLink.rttMs ?? '--'}ms`
       : input.phoneFallback
-        ? `HEADSET FALLBACK (>1.5s pause) · ${widthTxt}`
-        : `HEADSET-ONLY MATLESS · ${widthTxt}`;
+        ? 'HEADSET FALLBACK'
+        : 'SOLO HEADSET TRACKING';
 
     const sig = `${st.screen}|${st.score}|${st.combo}|${timerTxt}|${st.bannerMsg}|${st.phaseRepIndex}|${phoneStatus}|${this.paused}`;
     if (sig === this._lastHudSignature) return;
@@ -3408,11 +3485,11 @@ export class CardioDashXRRunner {
     ctx.font = '700 38px "JetBrains Mono", monospace';
     ctx.fillStyle = '#00f5ff';
     ctx.textAlign = 'left';
-    ctx.fillText(`SCORE ${st.score.toLocaleString()}  x${st.combo}`, 36, 62);
+    ctx.fillText(`SCORE ${st.score.toLocaleString()}  x${st.combo}`, 36, 56);
 
     ctx.fillStyle = st.timeRemaining <= 10 ? '#ff3131' : '#39ff14';
     ctx.textAlign = 'right';
-    ctx.fillText(timerTxt, canvas.width - 36, 62);
+    ctx.fillText(timerTxt, canvas.width - 36, 56);
 
     const repSuffix =
       st.phaseId === 'cardioWave' || st.screen !== 'playing'
@@ -3421,11 +3498,11 @@ export class CardioDashXRRunner {
     ctx.font = '700 40px Outfit, sans-serif';
     ctx.fillStyle = '#ffd500';
     ctx.textAlign = 'center';
-    ctx.fillText(this.paused ? 'PAUSED' : `${st.bannerMsg}${repSuffix}`, canvas.width / 2, 140);
+    ctx.fillText(this.paused ? 'PAUSED' : `${st.bannerMsg}${repSuffix}`, canvas.width / 2, 126);
 
-    ctx.font = '600 26px "JetBrains Mono", monospace';
-    ctx.fillStyle = input.phoneLive ? '#39ff14' : input.phoneFallback ? '#ffd500' : '#a8b4c8';
-    ctx.fillText(phoneStatus, canvas.width / 2, 210);
+    ctx.font = '600 24px "JetBrains Mono", monospace';
+    ctx.fillStyle = input.phoneLive ? '#39ff14' : '#a8b4c8';
+    ctx.fillText(phoneStatus, canvas.width / 2, 184);
 
     tex.needsUpdate = true;
   }
@@ -3457,30 +3534,7 @@ export class CardioDashXRRunner {
 
     if (this.state.screen === 'ready' && (e.code === 'Space' || e.code === 'Enter')) {
       e.preventDefault();
-      this.startSoloCalibrationFlow(true);
-      return;
-    }
-    if (this.state.screen === 'calib_flow') {
-      if (e.code === 'Space' || e.code === 'Enter') {
-        e.preventDefault();
-        this._confirmCalibrationStep();
-        return;
-      }
-      if (e.code === 'KeyK') {
-        this._finishSoloCalibAndStartStance();
-        return;
-      }
-      if (this.calibStep === 2) {
-        if (e.code === 'ArrowLeft' || e.code === 'KeyA') this._adjustWidthFt(-0.25);
-        if (e.code === 'ArrowRight' || e.code === 'KeyD') this._adjustWidthFt(0.25);
-      } else if (this.calibStep === 3) {
-        if (e.code === 'ArrowLeft' || e.code === 'KeyA') this._applySoloNudge(-0.04, 0, 0);
-        if (e.code === 'ArrowRight' || e.code === 'KeyD') this._applySoloNudge(0.04, 0, 0);
-        if (e.code === 'ArrowUp' || e.code === 'KeyW') this._applySoloNudge(0, -0.04, 0);
-        if (e.code === 'ArrowDown' || e.code === 'KeyS') this._applySoloNudge(0, 0.04, 0);
-        if (e.code === 'KeyQ') this._applySoloNudge(0, 0, 0.03);
-        if (e.code === 'KeyE') this._applySoloNudge(0, 0, -0.03);
-      }
+      this._startFromLobby();
       return;
     }
     if (this.state.screen === 'ended' && (e.code === 'Space' || e.code === 'Enter')) {
@@ -3510,10 +3564,13 @@ export class CardioDashXRRunner {
   }
 
   destroy(disconnectLink = true) {
-    this._stopVoiceCommands();
     window.removeEventListener('resize', this._onResizeBound);
     window.removeEventListener('keydown', this._onKeyDownBound);
     window.removeEventListener('keyup', this._onKeyUpBound);
+    if (this.renderer?.domElement) {
+      this.renderer.domElement.removeEventListener('pointermove', this._onPreviewPointerMoveBound);
+      this.renderer.domElement.removeEventListener('pointerdown', this._onPreviewPointerDownBound);
+    }
 
     if (this._unsubStatus) {
       this._unsubStatus();

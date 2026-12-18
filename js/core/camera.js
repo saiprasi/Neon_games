@@ -367,6 +367,26 @@ export class CameraManager {
     return true;
   }
 
+  async cycleCameraLens() {
+    await this.refreshDevices();
+    if (!this.devices || this.devices.length <= 1) {
+      return this.startRearUltraWideCamera();
+    }
+    const rearFirst = [
+      ...this.devices.filter((d) => !/front|user|selfie/i.test(d.rawLabel || d.label || '')),
+      ...this.devices.filter((d) => /front|user|selfie/i.test(d.rawLabel || d.label || '')),
+    ];
+    const currentIdx = rearFirst.findIndex((d) => d.deviceId === this.activeDeviceId);
+    const next = rearFirst[(currentIdx + 1) % rearFirst.length];
+    if (!next) return false;
+    const ok = await this.startCamera(next.deviceId);
+    if (ok) {
+      const isFront = /front|user|selfie/i.test(next.rawLabel || next.label || '');
+      this.setMirrored(isFront);
+    }
+    return ok;
+  }
+
   stopCamera(notify = true) {
     if (this.stream) {
       for (const track of this.stream.getTracks()) {

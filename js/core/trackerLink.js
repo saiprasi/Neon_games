@@ -1,14 +1,18 @@
+import Peer from 'peerjs';
+import QRCode from 'qrcode';
 import { audioEngine } from './audio.js';
 import { cameraManager } from './camera.js';
 import { poseEngine } from './poseEngine.js';
 import { drawNeonCircle, drawNeonLine, drawNeonText } from './renderer.js';
 
-const PEERJS_CDN_URL = 'https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js';
-const STORAGE_HEADSET_CODE = 'lk_tracker_room_code_v1';
-const STORAGE_PHONE_CODE = 'lk_phone_room_code_v1';
-const PEER_PREFIX = 'ncd-';
+const STORAGE_HEADSET_CODE = 'lk_weheal_headset_code_v1';
+const STORAGE_PHONE_CODE = 'lk_weheal_phone_code_v1';
+const PEER_PREFIX = 'weheal-';
 
-let peerJsLoadPromise = null;
+const ICE_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -31,82 +35,134 @@ function resolveAnatomicalFootCam(landmarks, side) {
 }
 
 /**
- * Lazy-loads PeerJS only when MR Headset Pairing or Phone Foot Tracker mode is activated.
+ * Extracts 4 digits from either "5760" or "weheal-5760". Returns "" if invalid.
  */
-export function ensurePeerJsLoaded() {
-  if (typeof window !== 'undefined' && typeof window.Peer === 'function') {
-    return Promise.resolve(window.Peer);
-  }
-  if (peerJsLoadPromise) return peerJsLoadPromise;
-
-  peerJsLoadPromise = new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = PEERJS_CDN_URL;
-    script.async = true;
-    script.crossOrigin = 'anonymous';
-    script.onload = () => {
-      if (typeof window.Peer === 'function') {
-        resolve(window.Peer);
-      } else {
-        peerJsLoadPromise = null;
-        reject(new Error('PeerJS loaded but window.Peer is unavailable.'));
-      }
-    };
-    script.onerror = () => {
-      peerJsLoadPromise = null;
-      reject(new Error('Failed to load PeerJS from unpkg CDN.'));
-    };
-    document.head.appendChild(script);
-  });
-
-  return peerJsLoadPromise;
+export function normalizeRoomCode(raw) {
+  const str = String(raw || '').trim();
+  const stripped = str.replace(/^weheal[-_\s]*/i, '').replace(/\D/g, '');
+  if (/^\d{4}$/.test(stripped)) return stripped;
+  const match = str.match(/(\d{4})/);
+  return match ? match[1] : '';
 }
 
-export function generateRoomCode() {
-  return String(Math.floor(1000 + Math.random() * 9000));
+export function formatFullRoomCode(raw) {
+  const digits = normalizeRoomCode(raw);
+  return digits ? `${PEER_PREFIX}${digits}` : '';
+}
+
+export function generateRoomCode(excludeCode = '') {
+  let code = String(Math.floor(1000 + Math.random() * 9000));
+  if (excludeCode && code === excludeCode) {
+    code = String(Math.floor(1000 + Math.random() * 9000));
+  }
+  return code;
 }
 
 export function getSavedHeadsetRoomCode() {
   try {
-    const code = localStorage.getItem(STORAGE_HEADSET_CODE) || '';
-    return /^\d{4}$/.test(code) ? code : '';
+    const sess = sessionStorage.getItem(STORAGE_HEADSET_CODE) || '';
+    const sessDigits = normalizeRoomCode(sess);
+    if (sessDigits) return sessDigits;
+    const local = localStorage.getItem(STORAGE_HEADSET_CODE) || '';
+    return normalizeRoomCode(local);
   } catch {
     return '';
   }
 }
 
 export function saveHeadsetRoomCode(code) {
+  const digits = normalizeRoomCode(code);
+  if (!digits) return;
   try {
-    if (/^\d{4}$/.test(code)) {
-      localStorage.setItem(STORAGE_HEADSET_CODE, code);
-    }
+    sessionStorage.setItem(STORAGE_HEADSET_CODE, digits);
+    localStorage.setItem(STORAGE_HEADSET_CODE, digits);
   } catch {
     // Ignore storage errors
   }
 }
 
-function getOrCreatePhoneRoomCode() {
+export function getSavedPhoneRoomCode() {
   try {
-    const existing = localStorage.getItem(STORAGE_PHONE_CODE) || '';
-    if (/^\d{4}$/.test(existing)) return existing;
-    const fresh = generateRoomCode();
-    localStorage.setItem(STORAGE_PHONE_CODE, fresh);
-    return fresh;
+    const sess = sessionStorage.getItem(STORAGE_PHONE_CODE) || '';
+    const sessDigits = normalizeRoomCode(sess);
+    if (sessDigits) return sessDigits;
+    const local = localStorage.getItem(STORAGE_PHONE_CODE) || '';
+    return normalizeRoomCode(local);
   } catch {
-    return generateRoomCode();
+    return '';
   }
 }
 
+export function savePhoneRoomCode(code) {
+  const digits = normalizeRoomCode(code);
+  if (!digits) return;
+  try {
+    sessionStorage.setItem(STORAGE_PHONE_CODE, digits);
+    localStorage.setItem(STORAGE_PHONE_CODE, digits);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getOrCreateHeadsetRoomCode() {
+  const existing = getSavedHeadsetRoomCode();
+  if (existing) return existing;
+  const fresh = generateRoomCode();
+  saveHeadsetRoomCode(fresh);
+  return fresh;
+}
+
+export function getPairingUrl(code) {
+  const full = formatFullRoomCode(code);
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  return `${origin}/?mode=tracker&code=${encodeURIComponent(full)}`;
+}
+
+export async function renderPairingQrToCanvas(canvasEl, code, opts = {}) {
+  const digits = normalizeRoomCode(code);
+  if (!canvasEl || !digits) return false;
+  const url = getPairingUrl(digits);
+  try {
+    await QRCode.toCanvas(canvasEl, url, {
+      width: opts.size || canvasEl.width || 240,
+      margin: opts.margin ?? 2,
+      errorCorrectionLevel: 'M',
+      color: {
+        dark: opts.dark || '#040812',
+        light: opts.light || '#ffffff',
+      },
+    });
+    return true;
+  } catch (err) {
+    console.warn('QR generation failed:', err);
+    return false;
+  }
+}
+
+const MIRROR_JOINTS = [
+  ['n', 'nose'],
+  ['ls', 'left_shoulder'],
+  ['rs', 'right_shoulder'],
+  ['lw', 'left_wrist'],
+  ['rw', 'right_wrist'],
+  ['lh', 'left_hip'],
+  ['rh', 'right_hip'],
+  ['lk', 'left_knee'],
+  ['rk', 'right_knee'],
+  ['la', 'left_ankle'],
+  ['ra', 'right_ankle'],
+];
+
 /**
- * Zero-backend WebRTC DataChannel bridge between 4 ft Rear-Camera Tripod Phone & XR Headset.
- * Uses unordered low-latency JSON DataChannel (reliable: false, serialization: 'json').
+ * Zero-backend PeerJS WebRTC DataChannel bridge between Quest Headset (Host: weheal-XXXX)
+ * and 4 ft Rear-Camera Tripod Phone (Client connecting via QR or room code).
  */
 class TrackerLink {
   constructor() {
     this.role = null; // 'phone' | 'headset' | null
     this.peer = null;
     this.conn = null;
-    this.roomCode = '';
+    this.roomCode = getSavedHeadsetRoomCode() || '';
     this.status = 'idle'; // 'idle' | 'loading' | 'waiting' | 'connecting' | 'connected' | 'error'
     this.errorMsg = '';
     this.rttMs = null;
@@ -136,9 +192,20 @@ class TrackerLink {
     this.latestStats = null;
 
     this._pingTimer = null;
+    this._retryTimer = null;
+    this._hostStartPromise = null;
     this._statusListeners = new Set();
     this._commandListeners = new Set();
     this._statsListeners = new Set();
+  }
+
+  _buildPeerOptions() {
+    return {
+      debug: 1,
+      config: {
+        iceServers: ICE_SERVERS,
+      },
+    };
   }
 
   setTrackerProfile(partial = {}) {
@@ -200,7 +267,7 @@ class TrackerLink {
   }
 
   /**
-   * Normalizes feet to anatomical Left/Right (l, r in [0..1]) relative to the 4 ft matless standing corridor.
+   * Normalizes feet to anatomical Left/Right (l, r in [0..1]) plus compact 2D skeleton for mirrors.
    */
   normalizeCorridorPose(playerState) {
     if (!playerState || !playerState.detected || !playerState.landmarks) {
@@ -211,7 +278,6 @@ class TrackerLink {
     if (this.phoneBaseline.collecting) {
       this._ingestCorridorBaselineSample(lm);
     } else if (!this.trackerProfile.calibReady) {
-      // Auto-capture initial corridor baseline passively when player stands in view
       this.startCorridorBaselineCapture();
       this._ingestCorridorBaselineSample(lm);
     }
@@ -230,8 +296,6 @@ class TrackerLink {
     const leftCam = resolveAnatomicalFootCam(lm, 'left');
     const rightCam = resolveAnatomicalFootCam(lm, 'right');
 
-    // Rear unmirrored camera faces the player, so player's anatomical Left is +X in camera space.
-    // Front mirrored camera has already flipped X in poseEngine, so player's Left is -X.
     const mirrored = cameraManager.isMirrored();
     const mapX = (camX) => {
       const dx = mirrored ? camX - base.centerX : base.centerX - camX;
@@ -254,6 +318,18 @@ class TrackerLink {
     const currentLeftAnkleY = lm.left_ankle ? lm.left_ankle.y : base.leftAnkleY;
     const currentRightAnkleY = lm.right_ankle ? lm.right_ankle.y : base.rightAnkleY;
 
+    const skel = {};
+    for (const [shortKey, lmName] of MIRROR_JOINTS) {
+      const pt = lm[lmName];
+      if (pt && (pt.visibility ?? 1) > 0.2) {
+        // Notice: poseEngine already flipped x when mirrored === true
+        skel[shortKey] = [
+          Math.round(clamp(pt.x, 0, 1) * 1000) / 1000,
+          Math.round(clamp(pt.y, 0, 1) * 1000) / 1000,
+        ];
+      }
+    }
+
     return {
       l: [lX, lY],
       r: [rX, rY],
@@ -264,6 +340,8 @@ class TrackerLink {
       calibReady: Boolean(this.trackerProfile.calibReady),
       cameraFacing: isRear ? 'rear' : 'front',
       distanceFt: this.trackerProfile.distanceFt,
+      fps: playerState.fps || 0,
+      skel,
     };
   }
 
@@ -297,6 +375,8 @@ class TrackerLink {
     return {
       role: this.role,
       roomCode: this.roomCode,
+      peerId: this.roomCode ? `${PEER_PREFIX}${this.roomCode}` : '',
+      pairingUrl: this.roomCode ? getPairingUrl(this.roomCode) : '',
       status: this.status,
       errorMsg: this.errorMsg,
       rttMs: this.rttMs,
@@ -341,6 +421,13 @@ class TrackerLink {
     }
   }
 
+  _clearRetryTimer() {
+    if (this._retryTimer) {
+      clearTimeout(this._retryTimer);
+      this._retryTimer = null;
+    }
+  }
+
   _attachConnection(conn) {
     if (this.conn && this.conn !== conn) {
       try {
@@ -353,6 +440,7 @@ class TrackerLink {
     this.conn = conn;
 
     conn.on('open', () => {
+      this._clearRetryTimer();
       this.status = 'connected';
       this.errorMsg = '';
       this._startPingLoop();
@@ -409,14 +497,15 @@ class TrackerLink {
       if (this.conn === conn) {
         this.conn = null;
         this.rttMs = null;
-        this.status = this.role === 'phone' && this.peer && !this.peer.destroyed ? 'waiting' : 'idle';
+        this.status = this.role === 'headset' && this.peer && !this.peer.destroyed && !this.peer.disconnected ? 'waiting' : 'idle';
         this._notifyStatus();
       }
     });
 
     conn.on('error', (err) => {
-      console.warn('TrackerLink DataChannel error:', err);
-      this.errorMsg = err?.message || 'WebRTC channel error';
+      console.error('TrackerLink DataChannel error:', err);
+      this.errorMsg = err?.message || err?.type || 'WebRTC channel error';
+      this.status = 'error';
       this._notifyStatus();
     });
   }
@@ -447,6 +536,8 @@ class TrackerLink {
       calibReady: Boolean(corridorPose.calibReady),
       cameraFacing: corridorPose.cameraFacing || 'rear',
       distanceFt: corridorPose.distanceFt || 4,
+      fps: corridorPose.fps || 0,
+      skel: corridorPose.skel || null,
       ts: Math.round(performance.now()),
     });
   }
@@ -465,33 +556,67 @@ class TrackerLink {
     return this.sendPacket({ t: 'stats', ...stats });
   }
 
-  async startPhoneHost(requestedCode = null) {
+  /**
+   * Reuses an active/initializing headset PeerJS host if healthy; otherwise starts it cleanly.
+   */
+  async ensureHeadsetHostActive() {
+    if (
+      this.role === 'headset' &&
+      this.roomCode &&
+      this.peer &&
+      !this.peer.destroyed &&
+      !this.peer.disconnected &&
+      (this.status === 'waiting' || this.status === 'connected' || this.status === 'loading')
+    ) {
+      if (this._hostStartPromise) {
+        try {
+          await this._hostStartPromise;
+        } catch {
+          // Handled inside status listeners
+        }
+      }
+      return this.roomCode;
+    }
+    return this.startHeadsetHost(getSavedHeadsetRoomCode() || null);
+  }
+
+  /**
+   * Disconnects current headset host, picks a new 4-digit code, saves to sessionStorage, and re-hosts.
+   */
+  async refreshHeadsetHost() {
+    const fresh = generateRoomCode(this.roomCode || getSavedHeadsetRoomCode());
+    saveHeadsetRoomCode(fresh);
+    return this.startHeadsetHost(fresh);
+  }
+
+  /**
+   * Quest Headset opens Peer ID `weheal-XXXX` and displays QR + room code on both 2D Hub & 3D WebXR lobby.
+   */
+  async startHeadsetHost(requestedCode = null) {
     this.disconnect();
-    this.role = 'phone';
+    this.role = 'headset';
     this.status = 'loading';
     this.errorMsg = '';
-    const code = /^\d{4}$/.test(String(requestedCode || '')) ? String(requestedCode) : getOrCreatePhoneRoomCode();
-    this.roomCode = code;
-    try {
-      localStorage.setItem(STORAGE_PHONE_CODE, code);
-    } catch {
-      // Ignore
-    }
+    const digits = normalizeRoomCode(requestedCode) || getOrCreateHeadsetRoomCode();
+    this.roomCode = digits;
+    saveHeadsetRoomCode(digits);
     this._notifyStatus();
 
-    const PeerCtor = await ensurePeerJsLoaded();
-
-    return new Promise((resolve, reject) => {
-      const peerId = `${PEER_PREFIX}${code}`;
-      const peer = new PeerCtor(peerId, { debug: 0 });
+    const startPromise = new Promise((resolve, reject) => {
+      const peerId = `${PEER_PREFIX}${digits}`;
+      const peer = new Peer(peerId, this._buildPeerOptions());
       this.peer = peer;
+      let settled = false;
 
       peer.on('open', () => {
         if (this.peer !== peer) return;
         this.status = 'waiting';
         this.errorMsg = '';
         this._notifyStatus();
-        resolve(code);
+        if (!settled) {
+          settled = true;
+          resolve(digits);
+        }
       });
 
       peer.on('connection', (conn) => {
@@ -499,62 +624,72 @@ class TrackerLink {
         this._attachConnection(conn);
       });
 
+      peer.on('disconnected', () => {
+        if (this.peer !== peer) return;
+        const msg = 'Disconnected from PeerJS signaling server';
+        console.error(`TrackerLink Headset Host disconnected (${peerId}):`, msg);
+        if (!this.isConnected()) {
+          this.status = 'error';
+          this.errorMsg = msg;
+        }
+        this._notifyStatus();
+      });
+
       peer.on('error', (err) => {
         if (this.peer !== peer) return;
-        console.warn('TrackerLink Phone Host Peer error:', err);
+        console.error(`TrackerLink Headset Host Peer error (${peerId}):`, err);
         if (err && err.type === 'unavailable-id') {
-          const fresh = generateRoomCode();
-          this.startPhoneHost(fresh).then(resolve).catch(reject);
+          const fresh = generateRoomCode(digits);
+          saveHeadsetRoomCode(fresh);
+          this.startHeadsetHost(fresh).then(resolve).catch(reject);
+          settled = true;
           return;
         }
         this.status = 'error';
-        this.errorMsg = err?.message || 'Peer signaling error';
+        this.errorMsg = err?.message || err?.type || 'Peer signaling error';
         this._notifyStatus();
-        reject(err);
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
       });
     });
+
+    this._hostStartPromise = startPromise;
+    return startPromise;
   }
 
-  async connectHeadsetToPhone(rawCode) {
-    const code = String(rawCode || '').trim();
-    if (!/^\d{4}$/.test(code)) {
+  /**
+   * Tripod Phone connects to Quest Headset (`weheal-XXXX`) via PeerJS DataChannel.
+   */
+  async connectPhoneToHeadset(rawCode, { autoRetry = true } = {}) {
+    const digits = normalizeRoomCode(rawCode);
+    if (!digits) {
       this.status = 'error';
-      this.errorMsg = 'Enter a valid 4-digit pairing code.';
+      this.errorMsg = 'Enter a valid room code (e.g. weheal-5760 or 5760).';
       this._notifyStatus();
       throw new Error(this.errorMsg);
     }
 
     this.disconnect();
-    this.role = 'headset';
-    this.roomCode = code;
-    this.status = 'loading';
+    this.role = 'phone';
+    this.roomCode = digits;
+    this.status = 'connecting';
     this.errorMsg = '';
-    saveHeadsetRoomCode(code);
+    savePhoneRoomCode(digits);
     this._notifyStatus();
 
-    const PeerCtor = await ensurePeerJsLoaded();
-
     return new Promise((resolve, reject) => {
-      const peer = new PeerCtor(undefined, { debug: 0 });
+      const peer = new Peer(undefined, this._buildPeerOptions());
       this.peer = peer;
       let settled = false;
 
-      const timeoutId = setTimeout(() => {
-        if (!settled && this.status !== 'connected') {
-          settled = true;
-          this.status = 'error';
-          this.errorMsg = `Timed out connecting to phone ${code}. Make sure Phone Foot Tracker mode is open.`;
-          this._notifyStatus();
-          reject(new Error(this.errorMsg));
-        }
-      }, 12000);
-
-      peer.on('open', () => {
-        if (this.peer !== peer) return;
+      const attemptDial = () => {
+        if (this.peer !== peer || peer.destroyed || !peer.open) return;
         this.status = 'connecting';
         this._notifyStatus();
 
-        const conn = peer.connect(`${PEER_PREFIX}${code}`, {
+        const conn = peer.connect(`${PEER_PREFIX}${digits}`, {
           reliable: false,
           serialization: 'json',
         });
@@ -563,20 +698,51 @@ class TrackerLink {
         conn.on('open', () => {
           if (!settled) {
             settled = true;
-            clearTimeout(timeoutId);
             resolve(true);
           }
         });
+      };
+
+      peer.on('open', () => {
+        if (this.peer !== peer) return;
+        attemptDial();
+      });
+
+      peer.on('disconnected', () => {
+        if (this.peer !== peer) return;
+        const msg = 'Disconnected from PeerJS signaling server';
+        console.error('TrackerLink Phone Client disconnected:', msg);
+        if (!this.isConnected()) {
+          this.status = 'error';
+          this.errorMsg = msg;
+          this._notifyStatus();
+        }
       });
 
       peer.on('error', (err) => {
         if (this.peer !== peer) return;
-        clearTimeout(timeoutId);
+        console.error('TrackerLink Phone Client Peer error:', err);
+        if (autoRetry && err?.type === 'peer-unavailable') {
+          this.status = 'waiting';
+          this.errorMsg = `Waiting for headset room weheal-${digits}... retrying`;
+          this._notifyStatus();
+          this._clearRetryTimer();
+          this._retryTimer = setTimeout(() => {
+            if (this.peer === peer && !this.isConnected()) {
+              attemptDial();
+            }
+          }, 2500);
+          if (!settled) {
+            settled = true;
+            resolve(false);
+          }
+          return;
+        }
         this.status = 'error';
         this.errorMsg =
           err?.type === 'peer-unavailable'
-            ? `Phone room ${code} not found. Check the 4-digit code on your tripod phone.`
-            : err?.message || 'Unable to connect to phone tracker.';
+            ? `Headset room weheal-${digits} not found. Check the code on the hub or inside XR.`
+            : err?.message || err?.type || 'Unable to reach headset.';
         this._notifyStatus();
         if (!settled) {
           settled = true;
@@ -588,6 +754,8 @@ class TrackerLink {
 
   disconnect() {
     this._stopPingLoop();
+    this._clearRetryTimer();
+    this._hostStartPromise = null;
     if (this.conn) {
       try {
         this.conn.close();
@@ -618,14 +786,122 @@ class TrackerLink {
 
 export const trackerLink = new TrackerLink();
 
+const MIRROR_BONES = [
+  ['ls', 'rs'],
+  ['ls', 'lw'],
+  ['rs', 'rw'],
+  ['ls', 'lh'],
+  ['rs', 'rh'],
+  ['lh', 'rh'],
+  ['lh', 'lk'],
+  ['rh', 'rk'],
+  ['lk', 'la'],
+  ['rk', 'ra'],
+];
+
 /**
- * Minimal Battery-Saving Rear-Camera 4 ft Tripod Phone Tracker UI.
- * Shows only: 4-digit pairing code, connection status (LIVE / PING),
- * anatomical L/R foot overlay, and a Remote Recenter button.
+ * Draws live MediaPipe skeleton + anatomical L/R foot indicators on a canvas.
+ * Optionally draws a live <video> camera preview underneath for the dedicated /tracker page.
+ */
+export function drawMirrorSkeletonOnCanvas(
+  ctx,
+  W,
+  H,
+  posePacket,
+  { videoEl = null, mirrored = false } = {}
+) {
+  ctx.fillStyle = '#03060f';
+  ctx.fillRect(0, 0, W, H);
+
+  if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+    ctx.save();
+    if (mirrored) {
+      ctx.translate(W, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(videoEl, 0, 0, W, H);
+    ctx.restore();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.28)';
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  for (let i = 1; i < 3; i++) {
+    drawNeonLine(ctx, (i / 3) * W, 0, (i / 3) * W, H, 'rgba(0, 245, 255, 0.25)', 1.5);
+  }
+  drawNeonLine(ctx, 0, H * 0.88, W, H * 0.88, 'rgba(57, 255, 20, 0.45)', 1.5);
+
+  if (!posePacket) {
+    drawNeonText(
+      ctx,
+      poseEngine.isReady ? 'Aim rear camera at your legs (~4 ft back)...' : 'Loading MediaPipe leg tracker...',
+      W * 0.5,
+      H * 0.5,
+      '#cbd5e1',
+      '600 16px "Plus Jakarta Sans", sans-serif'
+    );
+    return;
+  }
+
+  const sk = posePacket.skel;
+  if (sk) {
+    for (const [aKey, bKey] of MIRROR_BONES) {
+      const a = sk[aKey];
+      const b = sk[bKey];
+      if (!a || !b) continue;
+      drawNeonLine(ctx, a[0] * W, a[1] * H, b[0] * W, b[1] * H, 'rgba(0, 245, 255, 0.9)', 3);
+    }
+    if (sk.n) {
+      drawNeonCircle(ctx, sk.n[0] * W, sk.n[1] * H, 10, '#ffd500', 2, 0.25);
+    }
+    if (sk.la) {
+      const lx = sk.la[0] * W;
+      const ly = sk.la[1] * H;
+      drawNeonCircle(ctx, lx, ly, 15, '#00f5ff', 3, 0.45);
+      drawNeonText(ctx, 'L', lx, ly, '#ffffff', '700 13px "JetBrains Mono", monospace');
+    }
+    if (sk.ra) {
+      const rx = sk.ra[0] * W;
+      const ry = sk.ra[1] * H;
+      drawNeonCircle(ctx, rx, ry, 15, '#ff2bd6', 3, 0.45);
+      drawNeonText(ctx, 'R', rx, ry, '#ffffff', '700 13px "JetBrains Mono", monospace');
+    }
+  } else if (posePacket.l && posePacket.r) {
+    const lx = posePacket.l[0] * W;
+    const ly = posePacket.l[1] * H;
+    const rx = posePacket.r[0] * W;
+    const ry = posePacket.r[1] * H;
+    drawNeonCircle(ctx, lx, ly, 16, '#00f5ff', 3, 0.45);
+    drawNeonText(ctx, 'L', lx, ly, '#ffffff', '700 13px "JetBrains Mono", monospace');
+    drawNeonCircle(ctx, rx, ry, 16, '#ff2bd6', 3, 0.45);
+    drawNeonText(ctx, 'R', rx, ry, '#ffffff', '700 13px "JetBrains Mono", monospace');
+  }
+
+  const hasAnkles = Boolean(sk?.la && sk?.ra);
+  const framingOk = Boolean(posePacket.calibReady || hasAnkles);
+  ctx.fillStyle = framingOk ? '#39ff14' : '#ffd500';
+  ctx.font = '700 14px "JetBrains Mono", monospace';
+  ctx.textAlign = 'left';
+  ctx.fillText(
+    hasAnkles ? 'FRAMING OK · L / R ANKLES LOCKED' : 'STEP BACK SO BOTH ANKLES APPEAR',
+    12,
+    22
+  );
+  if (posePacket.fps) {
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#00f5ff';
+    ctx.fillText(`${posePacket.fps} FPS`, W - 12, 22);
+  }
+}
+
+/**
+ * Dedicated Rear-Camera Phone Foot Tracker Screen (/tracker, /?mode=tracker, or Phone Foot Tracker tab).
+ * Replaces the 15-game hub completely when active.
  */
 export class PhoneTrackerNodeUI {
-  constructor(rootEl, { onExitToHub } = {}) {
+  constructor(rootEl, { initialCode = '', onSwitchMode, onExitToHub } = {}) {
     this.root = rootEl;
+    this.initialCode = normalizeRoomCode(initialCode);
+    this.onSwitchMode = onSwitchMode || (() => {});
     this.onExitToHub = onExitToHub || (() => {});
 
     this._rafId = null;
@@ -634,8 +910,12 @@ export class PhoneTrackerNodeUI {
     this._unsubCmd = null;
   }
 
-  async open() {
+  async open(overrideCode = null) {
     this.destroy(false);
+    const activeDigits =
+      normalizeRoomCode(overrideCode) || this.initialCode || getSavedPhoneRoomCode() || '';
+    const formattedCode = activeDigits ? `${PEER_PREFIX}${activeDigits}` : '';
+
     this.root.hidden = false;
     this.root.setAttribute('aria-hidden', 'false');
     document.body.classList.add('runner-open');
@@ -643,24 +923,48 @@ export class PhoneTrackerNodeUI {
     this.root.innerHTML = `
       <div class="tracker-node-shell tracker-minimal-shell">
         <header class="tracker-node-header">
-          <button type="button" class="runner-ctrl-btn" id="trackerBackBtn">&larr; Hub</button>
-          <span class="tracker-conn-badge" id="trackerConnBadge">WAITING...</span>
+          <button type="button" class="runner-ctrl-btn" id="trackerBackBtn">&larr; Back to Hub</button>
+          <div class="mode-switcher-bar is-compact" id="trackerModeBar" role="group" aria-label="Session Mode">
+            <button type="button" class="mode-switch-btn" data-tracker-mode="projector">2D Floor Projector</button>
+            <button type="button" class="mode-switch-btn" data-tracker-mode="xr">MR / VR Headset</button>
+            <button type="button" class="mode-switch-btn is-active" data-tracker-mode="tracker">Phone Foot Tracker</button>
+          </div>
+          <span class="tracker-conn-badge" id="trackerConnBadge">${formattedCode ? 'Connecting...' : 'Waiting for code'}</span>
         </header>
 
         <main class="tracker-minimal-grid">
           <section class="tracker-card tracker-code-card">
-            <span class="tracker-label">HEADSET PAIRING CODE</span>
-            <div class="tracker-big-code tabular-nums" id="trackerBigCode">----</div>
-            <button type="button" class="btn-solid-cyan tracker-recenter-main-btn" id="remoteRecenterBtn">
-              Remote Recenter
-            </button>
+            <span class="tracker-label">HEADSET ROOM CODE (weheal-XXXX)</span>
+            <div class="xr-pair-row" style="justify-content:center; width:100%;">
+              <input
+                type="text"
+                autocomplete="off"
+                autocapitalize="none"
+                spellcheck="false"
+                maxlength="14"
+                class="xr-code-input tabular-nums"
+                style="width:190px;"
+                id="phoneCodeInput"
+                placeholder="weheal-5760"
+                value="${formattedCode}"
+              />
+              <button type="button" class="btn-solid-cyan" id="phoneConnectBtn">Connect</button>
+            </div>
+            <p class="tracker-hint" id="phoneLinkMsg">
+              ${formattedCode ? `Connecting to ${formattedCode}...` : 'Waiting for room code from headset hub or QR code.'}
+            </p>
+            <div class="tracker-calib-actions" style="justify-content:center;">
+              <button type="button" class="btn-outline" id="phoneSwitchLensBtn">Lens: Rear Camera</button>
+              <button type="button" class="btn-solid-lime" id="remoteRecenterBtn">Remote Recenter</button>
+            </div>
           </section>
 
           <section class="tracker-card tracker-mat-card">
             <div class="tracker-mat-head">
-              <span class="tracker-label">ANATOMICAL L / R FOOT OVERLAY (4 FT REAR)</span>
+              <span class="tracker-label">LIVE REAR CAMERA · SKELETON &amp; L / R FEET</span>
+              <span class="tracker-fps-readout tabular-nums" id="phoneLensTag">REAR · 4 FT</span>
             </div>
-            <canvas id="trackerMatCanvas" class="tracker-mat-canvas" width="465" height="270"></canvas>
+            <canvas id="trackerMatCanvas" class="tracker-mat-canvas" width="640" height="480" style="aspect-ratio:4/3;"></canvas>
           </section>
         </main>
       </div>
@@ -678,23 +982,82 @@ export class PhoneTrackerNodeUI {
     trackerLink.startCorridorBaselineCapture(5.0);
 
     await cameraManager.startRearUltraWideCamera();
+    this._refreshLensButton();
     if (!poseEngine.isReady && !poseEngine.isInitializing) {
       poseEngine.init();
     }
 
-    try {
-      await trackerLink.startPhoneHost();
-    } catch (err) {
-      console.warn('Phone host startup issue:', err);
+    if (activeDigits) {
+      try {
+        await trackerLink.connectPhoneToHeadset(activeDigits, { autoRetry: true });
+      } catch (err) {
+        console.error('Phone auto-connect failed:', err);
+      }
     }
 
     this._startLoop();
   }
 
+  _refreshLensButton() {
+    const btn = this.root.querySelector('#phoneSwitchLensBtn');
+    const tag = this.root.querySelector('#phoneLensTag');
+    const info = cameraManager.getActiveLensInfo();
+    if (btn) {
+      btn.textContent = info.ultraWideHint
+        ? 'Lens: 0.5x Ultra-Wide'
+        : info.facing === 'front'
+          ? 'Lens: Front (Switch)'
+          : 'Lens: Rear 1x (Switch)';
+    }
+    if (tag) {
+      tag.textContent = info.facing === 'front' ? 'FRONT MIRROR' : info.ultraWideHint ? 'REAR 0.5x' : 'REAR 1x';
+    }
+  }
+
   _bindEvents() {
     this.root.querySelector('#trackerBackBtn').addEventListener('click', () => {
       this.destroy(true);
-      this.onExitToHub();
+      this.onExitToHub('xr');
+    });
+
+    this.root.querySelectorAll('[data-tracker-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.trackerMode;
+        if (nextMode !== 'tracker') {
+          this.destroy(true);
+          this.onSwitchMode(nextMode);
+        }
+      });
+    });
+
+    const codeInput = this.root.querySelector('#phoneCodeInput');
+    const connectBtn = this.root.querySelector('#phoneConnectBtn');
+    const msgEl = this.root.querySelector('#phoneLinkMsg');
+
+    const doConnect = async () => {
+      audioEngine.unlock();
+      const digits = normalizeRoomCode(codeInput.value);
+      if (!digits) {
+        msgEl.textContent = 'Enter a valid code like weheal-5760 or 5760.';
+        return;
+      }
+      codeInput.value = `${PEER_PREFIX}${digits}`;
+      try {
+        await trackerLink.connectPhoneToHeadset(digits, { autoRetry: true });
+      } catch (err) {
+        msgEl.textContent = `Error: ${err?.message || 'Unable to connect.'}`;
+      }
+    };
+
+    connectBtn.addEventListener('click', doConnect);
+    codeInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') doConnect();
+    });
+
+    this.root.querySelector('#phoneSwitchLensBtn').addEventListener('click', async () => {
+      await cameraManager.cycleCameraLens();
+      trackerLink.startCorridorBaselineCapture();
+      this._refreshLensButton();
     });
 
     this.root.querySelector('#remoteRecenterBtn').addEventListener('click', () => {
@@ -703,22 +1066,30 @@ export class PhoneTrackerNodeUI {
     });
 
     const badgeEl = this.root.querySelector('#trackerConnBadge');
-    const codeEl = this.root.querySelector('#trackerBigCode');
 
     const updateStatusUi = (snap) => {
-      codeEl.textContent = snap.roomCode || '----';
+      if (snap.roomCode && document.activeElement !== codeInput && snap.role === 'phone') {
+        codeInput.value = `${PEER_PREFIX}${snap.roomCode}`;
+      }
       if (snap.connected) {
-        const pingTxt = snap.rttMs !== null ? `PING ${snap.rttMs} ms` : 'PING --';
+        const pingTxt = snap.rttMs !== null ? `${snap.rttMs} ms ping` : '-- ms ping';
         badgeEl.textContent = `LIVE · ${pingTxt}`;
         badgeEl.className = 'tracker-conn-badge is-live tabular-nums';
-      } else if (snap.status === 'waiting') {
-        badgeEl.textContent = 'WAITING · PING --';
+        msgEl.textContent = `Streaming live 3D leg landmarks to weheal-${snap.roomCode}.`;
+      } else if (snap.status === 'connecting') {
+        badgeEl.textContent = 'Connecting...';
         badgeEl.className = 'tracker-conn-badge is-waiting tabular-nums';
+        msgEl.textContent = `Connecting to weheal-${snap.roomCode}...`;
+      } else if (snap.status === 'waiting') {
+        badgeEl.textContent = 'Connecting...';
+        badgeEl.className = 'tracker-conn-badge is-waiting tabular-nums';
+        msgEl.textContent = snap.errorMsg || `Waiting for headset room weheal-${snap.roomCode}...`;
       } else if (snap.status === 'error') {
-        badgeEl.textContent = 'ERROR';
+        badgeEl.textContent = `Error: ${snap.errorMsg || 'Connection failed'}`;
         badgeEl.className = 'tracker-conn-badge is-error';
+        msgEl.textContent = `Error: ${snap.errorMsg || 'Check the room code and try again.'}`;
       } else {
-        badgeEl.textContent = 'CONNECTING...';
+        badgeEl.textContent = 'Waiting for code';
         badgeEl.className = 'tracker-conn-badge';
       }
     };
@@ -729,6 +1100,8 @@ export class PhoneTrackerNodeUI {
     this._unsubCmd = trackerLink.onCommand((cmd) => {
       if (cmd?.action === 'calibStance') {
         trackerLink.startCorridorBaselineCapture(cmd.payload?.corridorWidthFt);
+      } else if (cmd?.action === 'settings' && typeof cmd.payload?.corridorWidthFt === 'number') {
+        trackerLink.setTrackerProfile({ corridorWidthFt: cmd.payload.corridorWidthFt });
       }
     });
   }
@@ -743,44 +1116,16 @@ export class PhoneTrackerNodeUI {
       const playerState = poseEngine.step(now);
       const corridorPose = trackerLink.normalizeCorridorPose(playerState);
 
-      // Stream compact 30 Hz anatomical foot packets over WebRTC DataChannel
       if (corridorPose && trackerLink.isConnected() && now - this._lastSendMs >= 33) {
         this._lastSendMs = now;
         trackerLink.sendCorridorPosePacket(corridorPose);
       }
 
-      // Render dark OLED-friendly anatomical L / R foot overlay
-      const W = matCanvas.width;
-      const H = matCanvas.height;
-      matCtx.fillStyle = '#000000';
-      matCtx.fillRect(0, 0, W, H);
-
-      for (let i = 1; i < 3; i++) {
-        drawNeonLine(matCtx, (i / 3) * W, 0, (i / 3) * W, H, 'rgba(0, 245, 255, 0.28)', 1.5);
-      }
-      drawNeonLine(matCtx, 0, H * 0.84, W, H * 0.84, 'rgba(57, 255, 20, 0.45)', 1.5);
-
-      if (corridorPose) {
-        const lx = corridorPose.l[0] * W;
-        const ly = corridorPose.l[1] * H;
-        const rx = corridorPose.r[0] * W;
-        const ry = corridorPose.r[1] * H;
-
-        drawNeonLine(matCtx, lx, ly, rx, ry, 'rgba(255, 213, 0, 0.42)', 1.5);
-        drawNeonCircle(matCtx, lx, ly, 16, '#00f5ff', 2.5, 0.45);
-        drawNeonText(matCtx, 'L', lx, ly, '#ffffff', '700 13px "JetBrains Mono", monospace');
-        drawNeonCircle(matCtx, rx, ry, 16, '#ff2bd6', 2.5, 0.45);
-        drawNeonText(matCtx, 'R', rx, ry, '#ffffff', '700 13px "JetBrains Mono", monospace');
-      } else {
-        drawNeonText(
-          matCtx,
-          poseEngine.isReady ? 'Stand ~4 ft in front of rear camera' : 'Starting rear pose tracker...',
-          W / 2,
-          H / 2,
-          '#76849b',
-          '500 14px "Plus Jakarta Sans", sans-serif'
-        );
-      }
+      const video = cameraManager.isActive() ? cameraManager.getVideoElement() : null;
+      drawMirrorSkeletonOnCanvas(matCtx, matCanvas.width, matCanvas.height, corridorPose, {
+        videoEl: video,
+        mirrored: cameraManager.isMirrored(),
+      });
 
       this._rafId = requestAnimationFrame(stepLoop);
     };

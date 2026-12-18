@@ -41,11 +41,11 @@
 
         <div class="mode-switcher-bar" id="hubModeSwitcher" role="group" aria-label="Session Mode">
           <button type="button" class="mode-switch-btn is-active" data-play-mode="projector" aria-pressed="true">2D Floor Projector</button>
-          <button type="button" class="mode-switch-btn" data-play-mode="xr" aria-pressed="false">MR Holographic (Headset)</button>
+          <button type="button" class="mode-switch-btn" data-play-mode="xr" aria-pressed="false">MR / VR Headset</button>
           <button type="button" class="mode-switch-btn" data-play-mode="tracker" aria-pressed="false">Phone Foot Tracker</button>
         </div>
 
-        <nav class="quick-actions" aria-label="Calibration and display controls">
+        <nav class="quick-actions" id="projectorQuickActions" aria-label="Calibration and display controls">
           <button type="button" class="action-btn" id="btnCameraSetup">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
@@ -88,7 +88,7 @@
         <section class="hub-intro" aria-labelledby="hubHeading">
           <div class="hub-intro-copy">
             <h1 id="hubHeading" class="hub-title">Rehabilitation Projection Hub</h1>
-            <p class="hub-subtitle">
+            <p class="hub-subtitle" id="hubSubtitle">
               Touch-ready launcher for projected EVA foam floor therapy (1.55m &times; 0.87m) and wall-mounted upper-limb tracking.
             </p>
           </div>
@@ -128,6 +128,8 @@
             <button type="button" class="text-action-btn" id="btnAudioToggle" aria-pressed="false">Sound: On</button>
           </div>
         </section>
+
+        <section id="xrHubPairingCard" class="xr-hub-pairing-card" hidden aria-label="Phone Camera Pairing"></section>
 
         <section class="games-grid" id="gamesGrid" aria-label="Available rehabilitation games"></section>
       </main>
