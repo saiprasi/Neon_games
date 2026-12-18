@@ -1,0 +1,6 @@
+{
+  "name": "LuminaKinect Rehab Hub",
+  "description": "Projector-safe neon rehabilitation exergame hub with smartphone camera pose tracking and 4-corner floor homography calibration.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

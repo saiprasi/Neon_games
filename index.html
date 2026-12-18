@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#000000" />
+    <title>LuminaKinect Rehab Hub</title>
+    <meta
+      name="description"
+      content="Projector-safe neon rehabilitation exergame hub with smartphone camera pose tracking and 4-corner floor homography calibration."
+    />
+    <meta property="og:title" content="LuminaKinect Rehab Hub" />
+    <meta
+      property="og:description"
+      content="Projector-safe neon rehabilitation exergame hub with smartphone camera pose tracking and 4-corner floor homography calibration."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Outfit:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/css/styles.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar" role="banner">
+        <div class="brand-zone">
+          <a href="/" class="brand-title" id="brandHomeLink">LuminaKinect</a>
+        </div>
+
+        <div class="mode-switcher-bar" id="hubModeSwitcher" role="group" aria-label="Session Mode">
+          <button type="button" class="mode-switch-btn is-active" data-play-mode="projector" aria-pressed="true">2D Floor Projector</button>
+          <button type="button" class="mode-switch-btn" data-play-mode="xr" aria-pressed="false">MR Holographic (Headset)</button>
+          <button type="button" class="mode-switch-btn" data-play-mode="tracker" aria-pressed="false">Phone Foot Tracker</button>
+        </div>
+
+        <nav class="quick-actions" aria-label="Calibration and display controls">
+          <button type="button" class="action-btn" id="btnCameraSetup">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+              <circle cx="12" cy="13" r="4" />
+            </svg>
+            <span>Camera Setup</span>
+          </button>
+
+          <button type="button" class="action-btn" id="btnFloorCalib">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polygon points="4 6 20 6 22 18 2 18" />
+              <line x1="8" y1="6" x2="6" y2="18" />
+              <line x1="16" y1="6" x2="18" y2="18" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+            </svg>
+            <span>Floor 4-Corner</span>
+          </button>
+
+          <button type="button" class="action-btn" id="btnStanceCalib">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="5" r="2.2" />
+              <path d="M12 8v6M8 10h8M10 21l2-7 2 7" />
+            </svg>
+            <span>Stance Calibration</span>
+          </button>
+
+          <button type="button" class="action-btn action-btn-primary" id="btnFullscreen">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polyline points="15 3 21 3 21 9" />
+              <polyline points="9 21 3 21 3 15" />
+              <line x1="21" y1="3" x2="14" y2="10" />
+              <line x1="3" y1="21" x2="10" y2="14" />
+            </svg>
+            <span id="btnFullscreenLabel">HDMI Fullscreen</span>
+          </button>
+        </nav>
+      </header>
+
+      <main class="hub-main">
+        <section class="hub-intro" aria-labelledby="hubHeading">
+          <div class="hub-intro-copy">
+            <h1 id="hubHeading" class="hub-title">Rehabilitation Projection Hub</h1>
+            <p class="hub-subtitle">
+              Touch-ready launcher for projected EVA foam floor therapy (1.55m &times; 0.87m) and wall-mounted upper-limb tracking.
+            </p>
+          </div>
+          <div class="readiness-bar" id="readinessBar" aria-live="polite">
+            <span class="readiness-item" id="statusCamera">Camera: Not Started</span>
+            <span class="meta-sep" aria-hidden="true">&middot;</span>
+            <span class="readiness-item" id="statusFloor">Floor Mat: Default Grid</span>
+            <span class="meta-sep" aria-hidden="true">&middot;</span>
+            <span class="readiness-item" id="statusStance">Stance: Uncalibrated</span>
+          </div>
+        </section>
+
+        <section class="filter-section" aria-label="Game filters">
+          <div class="filter-groups">
+            <div class="filter-group">
+              <span class="filter-label" id="surfaceFilterLabel">Surface / Mode</span>
+              <div class="segmented-bar" role="group" aria-labelledby="surfaceFilterLabel" id="surfaceFilterGroup">
+                <button type="button" class="filter-btn is-active" data-surface="all" aria-pressed="true">All Modes</button>
+                <button type="button" class="filter-btn" data-surface="floor" aria-pressed="false">Floor Games</button>
+                <button type="button" class="filter-btn" data-surface="screen" aria-pressed="false">Screen / Wall Games</button>
+              </div>
+            </div>
+
+            <div class="filter-group">
+              <span class="filter-label" id="audienceFilterLabel">Target Player</span>
+              <div class="segmented-bar" role="group" aria-labelledby="audienceFilterLabel" id="audienceFilterGroup">
+                <button type="button" class="filter-btn is-active" data-audience="all" aria-pressed="true">All Players</button>
+                <button type="button" class="filter-btn" data-audience="kids" aria-pressed="false">Kids</button>
+                <button type="button" class="filter-btn" data-audience="adults" aria-pressed="false">Adults</button>
+                <button type="button" class="filter-btn" data-audience="elders" aria-pressed="false">Elders</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="filter-summary-row">
+            <p class="results-count" id="resultsCount" aria-live="polite">Showing all 15 Games</p>
+            <button type="button" class="text-action-btn" id="btnAudioToggle" aria-pressed="false">Sound: On</button>
+          </div>
+        </section>
+
+        <section class="games-grid" id="gamesGrid" aria-label="Available rehabilitation games"></section>
+      </main>
+    </div>
+
+    <!-- Modal Layer (Preview, Camera Setup, Floor 4-Corner, Stance Calibration) -->
+    <div id="modalBackdrop" class="modal-backdrop" hidden aria-hidden="true"></div>
+
+    <!-- Fullscreen 2D Game Runner Shell -->
+    <div id="gameRunnerRoot" class="game-runner-root" hidden aria-hidden="true"></div>
+
+    <!-- Fullscreen Mixed Reality / VR Runner Shell -->
+    <div id="xrRunnerRoot" class="game-runner-root" hidden aria-hidden="true"></div>
+
+    <!-- Fullscreen Phone Foot Tracker Node Shell -->
+    <div id="phoneTrackerRoot" class="game-runner-root" hidden aria-hidden="true"></div>
+
+    <script type="module" src="/js/main.js"></script>
+  </body>
+</html>
