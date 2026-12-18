@@ -193,6 +193,8 @@ class TrackerLink {
 
     this._pingTimer = null;
     this._retryTimer = null;
+    this._hostReconnectTimer = null;
+    this._hostReconnectAttempts = 0;
     this._hostStartPromise = null;
     this._statusListeners = new Set();
     this._commandListeners = new Set();
@@ -201,7 +203,7 @@ class TrackerLink {
 
   _buildPeerOptions() {
     return {
-      debug: 1,
+      debug: 0,
       config: {
         iceServers: ICE_SERVERS,
       },
@@ -428,6 +430,13 @@ class TrackerLink {
     }
   }
 
+  _clearHostReconnectTimer() {
+    if (this._hostReconnectTimer) {
+      clearTimeout(this._hostReconnectTimer);
+      this._hostReconnectTimer = null;
+    }
+  }
+
   _attachConnection(conn) {
     if (this.conn && this.conn !== conn) {
       try {
@@ -503,7 +512,8 @@ class TrackerLink {
     });
 
     conn.on('error', (err) => {
-      console.error('TrackerLink DataChannel error:', err);
+      if (this.conn !== conn) return;
+      console.warn('TrackerLink DataChannel error:', err);
       this.errorMsg = err?.message || err?.type || 'WebRTC channel error';
       this.status = 'error';
       this._notifyStatus();
@@ -597,6 +607,7 @@ class TrackerLink {
     this.role = 'headset';
     this.status = 'loading';
     this.errorMsg = '';
+    this._hostReconnectAttempts = 0;
     const digits = normalizeRoomCode(requestedCode) || getOrCreateHeadsetRoomCode();
     this.roomCode = digits;
     saveHeadsetRoomCode(digits);
@@ -608,9 +619,45 @@ class TrackerLink {
       this.peer = peer;
       let settled = false;
 
+      const scheduleReconnect = () => {
+        if (this.peer !== peer || peer.destroyed) return;
+        if (this._hostReconnectTimer) return;
+        if (this._hostReconnectAttempts >= 4) {
+          if (!this.isConnected()) {
+            this.status = 'error';
+            this.errorMsg = 'Disconnected from PeerJS signaling server';
+            this._notifyStatus();
+          }
+          return;
+        }
+        this._hostReconnectAttempts += 1;
+        const delayMs = 1500 * this._hostReconnectAttempts;
+        console.warn(
+          `TrackerLink Headset Host signaling dropped (${peerId}); reconnecting in ${delayMs}ms (attempt ${this._hostReconnectAttempts}/4)...`
+        );
+        this._hostReconnectTimer = setTimeout(() => {
+          this._hostReconnectTimer = null;
+          if (this.peer !== peer || peer.destroyed) return;
+          try {
+            if (peer.disconnected) {
+              peer.reconnect();
+            }
+          } catch (reconnectErr) {
+            console.warn(`TrackerLink Headset Host reconnect failed (${peerId}):`, reconnectErr);
+            if (!this.isConnected()) {
+              this.status = 'error';
+              this.errorMsg = 'Disconnected from PeerJS signaling server';
+              this._notifyStatus();
+            }
+          }
+        }, delayMs);
+      };
+
       peer.on('open', () => {
         if (this.peer !== peer) return;
-        this.status = 'waiting';
+        this._clearHostReconnectTimer();
+        this._hostReconnectAttempts = 0;
+        this.status = this.isConnected() ? 'connected' : 'waiting';
         this.errorMsg = '';
         this._notifyStatus();
         if (!settled) {
@@ -625,26 +672,29 @@ class TrackerLink {
       });
 
       peer.on('disconnected', () => {
-        if (this.peer !== peer) return;
-        const msg = 'Disconnected from PeerJS signaling server';
-        console.error(`TrackerLink Headset Host disconnected (${peerId}):`, msg);
-        if (!this.isConnected()) {
-          this.status = 'error';
-          this.errorMsg = msg;
-        }
-        this._notifyStatus();
+        if (this.peer !== peer || peer.destroyed) return;
+        scheduleReconnect();
       });
 
       peer.on('error', (err) => {
         if (this.peer !== peer) return;
-        console.error(`TrackerLink Headset Host Peer error (${peerId}):`, err);
         if (err && err.type === 'unavailable-id') {
+          console.warn(`TrackerLink room ${peerId} unavailable; rotating code.`);
           const fresh = generateRoomCode(digits);
           saveHeadsetRoomCode(fresh);
           this.startHeadsetHost(fresh).then(resolve).catch(reject);
           settled = true;
           return;
         }
+        if (
+          (err?.type === 'network' || err?.type === 'socket-closed' || err?.type === 'disconnected') &&
+          !peer.destroyed &&
+          this._hostReconnectAttempts < 4
+        ) {
+          scheduleReconnect();
+          return;
+        }
+        console.warn(`TrackerLink Headset Host Peer error (${peerId}):`, err);
         this.status = 'error';
         this.errorMsg = err?.message || err?.type || 'Peer signaling error';
         this._notifyStatus();
@@ -683,6 +733,7 @@ class TrackerLink {
       const peer = new Peer(undefined, this._buildPeerOptions());
       this.peer = peer;
       let settled = false;
+      let phoneReconnectAttempts = 0;
 
       const attemptDial = () => {
         if (this.peer !== peer || peer.destroyed || !peer.open) return;
@@ -705,13 +756,28 @@ class TrackerLink {
 
       peer.on('open', () => {
         if (this.peer !== peer) return;
+        phoneReconnectAttempts = 0;
         attemptDial();
       });
 
       peer.on('disconnected', () => {
-        if (this.peer !== peer) return;
+        if (this.peer !== peer || peer.destroyed) return;
+        if (phoneReconnectAttempts < 3) {
+          phoneReconnectAttempts += 1;
+          console.warn(`TrackerLink Phone Client signaling dropped; reconnecting (${phoneReconnectAttempts}/3)...`);
+          this._clearRetryTimer();
+          this._retryTimer = setTimeout(() => {
+            if (this.peer !== peer || peer.destroyed) return;
+            try {
+              if (peer.disconnected) peer.reconnect();
+            } catch (reconnectErr) {
+              console.warn('TrackerLink Phone Client reconnect failed:', reconnectErr);
+            }
+          }, 1500 * phoneReconnectAttempts);
+          return;
+        }
         const msg = 'Disconnected from PeerJS signaling server';
-        console.error('TrackerLink Phone Client disconnected:', msg);
+        console.warn('TrackerLink Phone Client disconnected:', msg);
         if (!this.isConnected()) {
           this.status = 'error';
           this.errorMsg = msg;
@@ -721,7 +787,6 @@ class TrackerLink {
 
       peer.on('error', (err) => {
         if (this.peer !== peer) return;
-        console.error('TrackerLink Phone Client Peer error:', err);
         if (autoRetry && err?.type === 'peer-unavailable') {
           this.status = 'waiting';
           this.errorMsg = `Waiting for headset room weheal-${digits}... retrying`;
@@ -738,6 +803,14 @@ class TrackerLink {
           }
           return;
         }
+        if (
+          (err?.type === 'network' || err?.type === 'socket-closed') &&
+          !peer.destroyed &&
+          phoneReconnectAttempts < 3
+        ) {
+          return;
+        }
+        console.warn('TrackerLink Phone Client Peer error:', err);
         this.status = 'error';
         this.errorMsg =
           err?.type === 'peer-unavailable'
@@ -755,23 +828,32 @@ class TrackerLink {
   disconnect() {
     this._stopPingLoop();
     this._clearRetryTimer();
+    this._clearHostReconnectTimer();
+    this._hostReconnectAttempts = 0;
     this._hostStartPromise = null;
-    if (this.conn) {
+
+    const prevConn = this.conn;
+    this.conn = null;
+    if (prevConn) {
       try {
-        this.conn.close();
+        prevConn.removeAllListeners?.();
+        prevConn.close();
       } catch {
         // Ignore
       }
-      this.conn = null;
     }
-    if (this.peer) {
+
+    const prevPeer = this.peer;
+    this.peer = null;
+    if (prevPeer) {
       try {
-        this.peer.destroy();
+        prevPeer.removeAllListeners?.();
+        prevPeer.destroy();
       } catch {
         // Ignore
       }
-      this.peer = null;
     }
+
     this.role = null;
     this.status = 'idle';
     this.errorMsg = '';

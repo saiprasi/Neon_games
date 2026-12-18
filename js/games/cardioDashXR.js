@@ -65,11 +65,31 @@ const LANE_X_METERS = [-LANE_WIDTH_M, 0, LANE_WIDTH_M];
 const RUNWAY_LEN_M = 7.5;
 
 const TRAIN_SPECS = [
-  { key: 'trainOrange', hex: 0xff7b1c, css: '#ff7b1c' },
-  { key: 'trainYellow', hex: 0xffd500, css: '#ffd500' },
-  { key: 'trainRed', hex: 0xff3131, css: '#ff3131' },
-  { key: 'trainGreen', hex: 0x39ff14, css: '#39ff14' },
+  { key: 'trainOrange', name: 'Orange', hex: 0xff7b1c, css: '#ff7b1c' },
+  { key: 'trainCyan', name: 'Cyan', hex: 0x00e5ff, css: '#00e5ff' },
+  { key: 'trainRed', name: 'Red', hex: 0xff2942, css: '#ff2942' },
+  { key: 'trainGreen', name: 'Green', hex: 0x39ff14, css: '#39ff14' },
 ];
+
+const XR_LEVELS = [
+  { level: 1, label: 'Warm-Up', speedMult: 0.65 },
+  { level: 2, label: 'Easy Stride', speedMult: 0.78 },
+  { level: 3, label: 'Steady Pace', speedMult: 0.90 },
+  { level: 4, label: 'Active Rail', speedMult: 1.02 },
+  { level: 5, label: 'Brisk Cardio', speedMult: 1.15 },
+  { level: 6, label: 'Fast Track', speedMult: 1.28 },
+  { level: 7, label: 'Turbo Dash', speedMult: 1.42 },
+  { level: 8, label: 'High Intensity', speedMult: 1.56 },
+  { level: 9, label: 'Hyper Rail', speedMult: 1.70 },
+  { level: 10, label: 'Max Speed', speedMult: 1.85 },
+];
+
+const LEVEL_WORDS = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+
+function getXrLevelSpec(levelNum) {
+  const idx = Math.max(0, Math.min(XR_LEVELS.length - 1, Math.round(levelNum || 1) - 1));
+  return XR_LEVELS[idx];
+}
 
 const LUNGE_SEQUENCE = [
   { foot: 'left', lane: 1, label: 'L FOOT', cue: 'Left leg center!', hex: 0x00f5ff, css: '#00f5ff', isPower: false },
@@ -272,6 +292,20 @@ class XRAudioBank {
     if (typeof fallbackFn === 'function') fallbackFn();
   }
 
+  playTriumphFanfare() {
+    if (audioEngine.isMuted()) return;
+    const ctx = audioEngine.unlock();
+    if (this.musicGain && ctx) {
+      const t = ctx.currentTime;
+      const duckTarget = this.musicVol * 0.22;
+      const restoreTarget = this.musicVol * (this.ducked ? 0.6 : 1.0);
+      this.musicGain.gain.setTargetAtTime(duckTarget, t, 0.05);
+      this.musicGain.gain.setTargetAtTime(restoreTarget, t + 2.0, 0.25);
+    }
+    this.playSfx('sfxSetClear', null);
+    audioEngine.playTriumphFanfare();
+  }
+
   dispose() {
     this.disposed = true;
     this.stopMusic();
@@ -337,13 +371,21 @@ export class CardioDashXRRunner {
     this._xrControllers = [];
     this._pointerReticle = null;
     this._hoveredHitId = null;
+    this._gazeHitId = null;
+    this._gazeDwell = { id: null, elapsed: 0, fired: false };
     this._raycaster = null;
     this._tempMatrix = null;
 
     this.matlessCalib = this._loadMatlessCalib();
     this.calibAnchor = { x: 0, z: 0, yaw: 0 };
     this._pendingAutoAnchor = true;
+    this._autoAnchorFramesLeft = 4;
     this._gamepadPrevButtons = new Map();
+    this._nextTrainVariantIdx = 0;
+    this._grayTexCache = new Map();
+    this._exitInitiatedByApp = false;
+    this._exitToastTimer = null;
+    this._lastFrameErrorAt = 0;
 
     this.state = null;
     this.paused = false;
@@ -503,6 +545,7 @@ export class CardioDashXRRunner {
             </button>
           </section>
           <p class="xr-cap-status" id="xrCapabilityMsg">Checking WebXR headset capabilities...</p>
+          <div class="xr-session-toast" id="xrSessionToast" role="status" aria-live="polite" hidden></div>
 
           <div class="xr-cards-grid">
             <section class="tracker-card">
@@ -577,7 +620,10 @@ export class CardioDashXRRunner {
 
       <div id="xrViewportLayer" class="xr-viewport-layer" hidden>
         <div id="xrDomOverlay" class="xr-dom-overlay">
-          <button type="button" class="runner-ctrl-btn" id="xrOverlayPanelBtn">Menu</button>
+          <button type="button" class="runner-ctrl-btn" id="xrStartOverlayBtn">Start</button>
+          <button type="button" class="runner-ctrl-btn" id="xrOverlayPanelBtn">Mirror</button>
+          <button type="button" class="runner-ctrl-btn" id="xrYawLeftOverlayBtn">&#8634;</button>
+          <button type="button" class="runner-ctrl-btn" id="xrYawRightOverlayBtn">&#8635;</button>
           <button type="button" class="runner-ctrl-btn" id="xrRecenterOverlayBtn">Recenter</button>
           <button type="button" class="runner-ctrl-btn" id="xrExitSessionBtn">Exit</button>
         </div>
@@ -708,9 +754,29 @@ export class CardioDashXRRunner {
     this.root.querySelector('#btnLaunchVR').addEventListener('click', () => this.launchSession('immersive-vr'));
     this.root.querySelector('#btnLaunchPreview3D').addEventListener('click', () => this.launchSession('preview'));
 
-    this.root.querySelector('#xrRecenterOverlayBtn').addEventListener('click', () => this.recenterWorldToPlayer(true));
+    this.root.querySelector('#xrStartOverlayBtn').addEventListener('click', () => {
+      if (!this.state) return;
+      if (this.state.screen === 'ready') this._executeLobbyAction('start');
+      else if (this.state.screen === 'level_prompt') this._executeLobbyAction('nextLevelYes');
+      else if (this.state.screen === 'ended') this._executeLobbyAction('start');
+      else {
+        this.paused = !this.paused;
+        this._lastLobbySignature = '';
+      }
+    });
+    this.root.querySelector('#xrYawLeftOverlayBtn').addEventListener('click', () => {
+      this._executeLobbyAction('yaw-');
+    });
+    this.root.querySelector('#xrYawRightOverlayBtn').addEventListener('click', () => {
+      this._executeLobbyAction('yaw+');
+    });
+    this.root.querySelector('#xrRecenterOverlayBtn').addEventListener('click', () => this.recenterWorldToPlayer(true, true));
     this.root.querySelector('#xrOverlayPanelBtn').addEventListener('click', () => {
       if (!this.state) return;
+      if (this.state.screen === 'level_prompt') {
+        this._executeLobbyAction('nextLevelNo');
+        return;
+      }
       if (this.state.screen === 'playing' || this.state.screen === 'countdown') {
         this.paused = !this.paused;
         this._lastLobbySignature = '';
@@ -813,6 +879,14 @@ export class CardioDashXRRunner {
     const capEl = this.root.querySelector('#xrCapabilityMsg');
     const assetStatusEl = this.root.querySelector('#xrAssetStatus');
 
+    this._exitInitiatedByApp = false;
+    const toastEl = this.root.querySelector('#xrSessionToast');
+    if (toastEl) toastEl.hidden = true;
+    if (this._exitToastTimer) {
+      clearTimeout(this._exitToastTimer);
+      this._exitToastTimer = null;
+    }
+
     // Request WebXR session immediately on user gesture before async Three.js/USDZ loads
     let session = preSession || null;
     if (mode !== 'preview' && !session) {
@@ -906,12 +980,19 @@ export class CardioDashXRRunner {
       });
 
       session.addEventListener('end', () => {
-        this._onXrSessionEnded();
+        const initiatedByExitBtn = Boolean(this._exitInitiatedByApp);
+        this._exitInitiatedByApp = false;
+        const msg = initiatedByExitBtn
+          ? 'XR session ended: Initiated by app Exit button.'
+          : 'XR session ended externally by browser/OS (system button, headset sleep, or boundary).';
+        console.info(`[CardioDashXR] ${msg}`);
+        this._onXrSessionEnded(msg, initiatedByExitBtn);
       });
 
       await this.renderer.xr.setSession(session);
       this._resetState();
       this._pendingAutoAnchor = true;
+      this._autoAnchorFramesLeft = 4;
       this._lastFrameMs = performance.now();
       this.renderer.setAnimationLoop((t, frame) => this._frameLoop(t, frame));
     } catch (err) {
@@ -920,6 +1001,7 @@ export class CardioDashXRRunner {
       console.error('Failed to launch XR session:', err);
       if (session) {
         try {
+          this._exitInitiatedByApp = true;
           await session.end();
         } catch {
           // Ignore
@@ -931,7 +1013,7 @@ export class CardioDashXRRunner {
     }
   }
 
-  _onXrSessionEnded() {
+  _onXrSessionEnded(reasonMsg = '', initiatedByExitBtn = false) {
     this.xrSession = null;
     if (this.renderer) {
       this.renderer.setAnimationLoop(null);
@@ -942,16 +1024,32 @@ export class CardioDashXRRunner {
     const viewportLayer = this.root.querySelector('#xrViewportLayer');
     if (setupShell) setupShell.hidden = false;
     if (viewportLayer) viewportLayer.hidden = true;
+
+    if (reasonMsg) {
+      const toastEl = this.root.querySelector('#xrSessionToast');
+      if (toastEl) {
+        toastEl.textContent = reasonMsg;
+        toastEl.className = `xr-session-toast ${initiatedByExitBtn ? 'is-app-exit' : 'is-external'}`;
+        toastEl.hidden = false;
+        if (this._exitToastTimer) clearTimeout(this._exitToastTimer);
+        this._exitToastTimer = setTimeout(() => {
+          toastEl.hidden = true;
+        }, 9000);
+      }
+    }
   }
 
   async endXrSession() {
+    this._exitInitiatedByApp = true;
     if (this.xrSession) {
       try {
         await this.xrSession.end();
       } catch {
-        this._onXrSessionEnded();
+        this._exitInitiatedByApp = false;
+        this._onXrSessionEnded('XR session ended: Initiated by app Exit button.', true);
       }
     } else {
+      this._exitInitiatedByApp = false;
       window.removeEventListener('resize', this._onResizeBound);
       window.removeEventListener('keydown', this._onKeyDownBound);
       window.removeEventListener('keyup', this._onKeyUpBound);
@@ -959,7 +1057,7 @@ export class CardioDashXRRunner {
         this.renderer.domElement.removeEventListener('pointermove', this._onPreviewPointerMoveBound);
         this.renderer.domElement.removeEventListener('pointerdown', this._onPreviewPointerDownBound);
       }
-      this._onXrSessionEnded();
+      this._onXrSessionEnded('3D Preview session ended by Exit button.', true);
     }
   }
 
@@ -1236,7 +1334,16 @@ export class CardioDashXRRunner {
     const sy = Math.max(size.y, 1e-4);
     const sz = Math.max(size.z, 1e-4);
 
-    if (opts.fitAxes === 'box-width') {
+    if (opts.fitAxes === 'box-exact') {
+      const scaleX = (opts.targetW || 1) / sx;
+      const scaleY = (opts.targetH || 1) / sy;
+      const scaleZ = (opts.targetD || 1) / sz;
+      rawClone.scale.set(
+        rawClone.scale.x * scaleX,
+        rawClone.scale.y * scaleY,
+        rawClone.scale.z * scaleZ
+      );
+    } else if (opts.fitAxes === 'box-width') {
       const scaleX = (opts.targetW || 1) / sx;
       const scaleY = Math.min((opts.targetH || 1) / sy, scaleX * 1.4);
       const scaleZ = Math.min((opts.targetD || 1) / sz, scaleY * 1.35);
@@ -1272,12 +1379,55 @@ export class CardioDashXRRunner {
     return { group: wrapper, box: finalBox, size: finalSize };
   }
 
+  _toGrayscaleRecolorTexture(srcTex) {
+    if (!srcTex || !srcTex.image) return null;
+    if (this._grayTexCache.has(srcTex.uuid)) {
+      return this._grayTexCache.get(srcTex.uuid);
+    }
+    const img = srcTex.image;
+    const w = Math.min(256, img.naturalWidth || img.videoWidth || img.width || 0);
+    const h = Math.min(256, img.naturalHeight || img.videoHeight || img.height || 0);
+    if (!w || !h) return null;
+
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      const imgData = ctx.getImageData(0, 0, w, h);
+      const d = imgData.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const lum = Math.round(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+        // Normalize luminance upward so colored tinting never turns red/yellow maps muddy or black
+        const boosted = Math.min(255, Math.round(92 + (lum / 255) * 163));
+        d[i] = boosted;
+        d[i + 1] = boosted;
+        d[i + 2] = boosted;
+      }
+      ctx.putImageData(imgData, 0, 0);
+
+      const grayTex = new this.THREE.CanvasTexture(canvas);
+      grayTex.colorSpace = this.THREE.SRGBColorSpace;
+      grayTex.wrapS = srcTex.wrapS;
+      grayTex.wrapT = srcTex.wrapT;
+      grayTex.repeat.copy(srcTex.repeat);
+      grayTex.offset.copy(srcTex.offset);
+      grayTex.needsUpdate = true;
+      this._grayTexCache.set(srcTex.uuid, grayTex);
+      this._disposables.push(grayTex);
+      return grayTex;
+    } catch {
+      return null;
+    }
+  }
+
   _createUsdzTrainVariant(template, spec) {
     const THREE = this.THREE;
     const norm = this._normalizeUsdzModel(template, {
-      targetW: 0.44,
-      targetH: 0.68,
-      targetD: 1.62,
+      targetW: 0.46,
+      targetH: 0.72,
+      targetD: 1.65,
       alignLongAxisZ: true,
       groundAtY: 0,
     });
@@ -1285,25 +1435,52 @@ export class CardioDashXRRunner {
 
     const tintColor = new THREE.Color(spec.hex);
     const white = new THREE.Color(0xffffff);
+    const vividColor = tintColor.clone().lerp(white, 0.14);
     const root = norm.group;
 
     root.traverse((child) => {
       if (!child.isMesh || !child.material) return;
+      const childName = (child.name || '').toLowerCase();
       const mats = Array.isArray(child.material) ? child.material : [child.material];
       const clonedMats = mats.map((m) => {
         const c = m.clone();
-        if (c.color) {
-          c.color.copy(white).lerp(tintColor, 0.78);
-        }
-        if (c.emissive) {
-          c.emissive.copy(tintColor);
-          c.emissiveIntensity = 0.28;
+        const matName = `${childName} ${(m.name || '').toLowerCase()}`;
+        const isDarkTrim = /wheel|tire|bogie|glass|window|leather|voltmeter|gauge|black/i.test(matName);
+
+        if (!isDarkTrim) {
+          if (c.map) {
+            const grayMap = this._toGrayscaleRecolorTexture(c.map);
+            if (grayMap) c.map = grayMap;
+          }
+          if (c.color) {
+            c.color.copy(vividColor);
+          }
+          if (c.emissive) {
+            c.emissive.copy(tintColor);
+            c.emissiveIntensity = 0.34;
+          }
+          if (typeof c.metalness === 'number') {
+            c.metalness = Math.min(c.metalness, 0.42);
+          }
+          if (typeof c.roughness === 'number') {
+            c.roughness = Math.max(c.roughness, 0.32);
+          }
         }
         c.needsUpdate = true;
         this._disposables.push(c);
         return c;
       });
       child.material = Array.isArray(child.material) ? clonedMats : clonedMats[0];
+    });
+
+    // Subtle colored neon side under-rails so each of the 4 colors reads vividly along the track
+    const railGeo = new THREE.BoxGeometry(0.022, 0.028, Math.max(0.95, norm.size.z * 0.92));
+    const railMat = new THREE.MeshBasicMaterial({ color: spec.hex });
+    this._disposables.push(railGeo, railMat);
+    [-0.21, 0.21].forEach((rx) => {
+      const bar = new THREE.Mesh(railGeo, railMat);
+      bar.position.set(rx, 0.022, 0);
+      root.add(bar);
     });
 
     const frontZ = Math.max(0.45, norm.box.max.z);
@@ -1626,7 +1803,7 @@ export class CardioDashXRRunner {
     coinGeo.rotateX(Math.PI / 2);
     const coinSideMat = new THREE.MeshStandardMaterial({ color: 0xffd500, metalness: 0.88, roughness: 0.2, emissive: 0x664400 });
     const coinFaceMat = new THREE.MeshBasicMaterial({ map: this.textures.coin || null, color: this.textures.coin ? 0xffffff : 0xffd500 });
-    for (let i = 0; i < 18; i++) {
+    for (let i = 0; i < 56; i++) {
       let coinObj = null;
       if (this.loadedUsdzTemplates.coin) {
         const norm = this._normalizeUsdzModel(this.loadedUsdzTemplates.coin, {
@@ -1704,10 +1881,10 @@ export class CardioDashXRRunner {
       if (this.loadedUsdzTemplates.squatGate) {
         const norm = this._normalizeUsdzModel(this.loadedUsdzTemplates.squatGate, {
           targetW: 2.15,
-          targetH: 1.62,
-          targetD: 0.48,
+          targetH: 3.24,
+          targetD: 0.50,
           alignLongAxisX: true,
-          fitAxes: 'box-width',
+          fitAxes: 'box-exact',
           groundAtY: 0,
         });
         if (norm) {
@@ -1724,33 +1901,36 @@ export class CardioDashXRRunner {
 
       if (!modelWrap) {
         const pylonMat = new THREE.MeshStandardMaterial({ color: 0x1b1429, metalness: 0.78, roughness: 0.3, emissive: 0x4b1280, emissiveIntensity: 0.35 });
-        const pylonGeo = new THREE.BoxGeometry(0.11, 1.65, 0.12);
+        const pylonGeo = new THREE.BoxGeometry(0.12, 3.30, 0.14);
         [-0.86, 0.86].forEach((px) => {
           const pylon = new THREE.Mesh(pylonGeo, pylonMat);
-          pylon.position.set(px, 0.825, 0);
+          pylon.position.set(px, 1.65, 0);
           sg.add(pylon);
         });
+        const topBeam = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.24, 0.18), pylonMat);
+        topBeam.position.set(0, 3.18, 0);
+        sg.add(topBeam);
       }
 
       const laserBeam = new THREE.Mesh(
-        new THREE.PlaneGeometry(1.74, modelWrap ? 0.12 : 0.38),
+        new THREE.PlaneGeometry(1.74, modelWrap ? 0.14 : 0.42),
         new THREE.MeshBasicMaterial({
           map: modelWrap ? null : this.textures.squatGate || null,
           color: modelWrap ? 0xff2bd6 : this.textures.squatGate ? 0xffffff : 0xc44dff,
           transparent: true,
-          opacity: modelWrap ? 0.72 : 0.88,
+          opacity: modelWrap ? 0.78 : 0.9,
           side: THREE.DoubleSide,
           depthWrite: false,
         })
       );
-      laserBeam.position.set(0, 1.25, 0.04);
+      laserBeam.position.set(0, 1.32, 0.04);
       sg.add(laserBeam);
 
       const banner = new THREE.Mesh(
-        new THREE.PlaneGeometry(0.88, 0.22),
+        new THREE.PlaneGeometry(1.04, 0.26),
         new THREE.MeshBasicMaterial({ map: squatLabelTex, transparent: true, side: THREE.DoubleSide })
       );
-      banner.position.set(0, 1.68, 0.06);
+      banner.position.set(0, 2.72, 0.06);
       sg.add(banner);
 
       sg.visible = false;
@@ -1987,25 +2167,66 @@ export class CardioDashXRRunner {
     this.summaryBoard = { canvas: sumCanvas, ctx: sumCanvas.getContext('2d'), tex: sumTex, mesh: sumMesh };
   }
 
-  recenterWorldToPlayer(announce = false) {
+  recenterWorldToPlayer(announce = false, resetTrim = true, xrFrame = null) {
     if (!this.worldGroup || !this.THREE) return;
-    const cam = this.renderer && this.renderer.xr.isPresenting ? this.renderer.xr.getCamera() : this.camera;
-    if (!cam) return;
 
-    cam.getWorldPosition(this._vecA);
-    cam.getWorldDirection(this._vecB);
-    this._vecB.y = 0;
+    let camX = 0;
+    let camZ = 0;
     let yaw = this.calibAnchor.yaw || 0;
-    if (this._vecB.lengthSq() > 0.0001) {
-      this._vecB.normalize();
-      yaw = Math.atan2(-this._vecB.x, -this._vecB.z);
+    let gotPose = false;
+
+    if (xrFrame && this.renderer?.xr?.isPresenting) {
+      const refSpace = this.renderer.xr.getReferenceSpace();
+      const viewerPose = refSpace ? xrFrame.getViewerPose(refSpace) : null;
+      if (viewerPose) {
+        const p = viewerPose.transform.position;
+        const o = viewerPose.transform.orientation;
+        const q = new this.THREE.Quaternion(o.x, o.y, o.z, o.w);
+        this._vecB.set(0, 0, -1).applyQuaternion(q);
+        this._vecB.y = 0;
+        camX = p.x;
+        camZ = p.z;
+        if (this._vecB.lengthSq() > 0.0001) {
+          this._vecB.normalize();
+          yaw = Math.atan2(-this._vecB.x, -this._vecB.z);
+        }
+        gotPose = true;
+      }
     }
-    this.calibAnchor = { x: this._vecA.x, z: this._vecA.z, yaw };
+
+    if (!gotPose) {
+      const cam = this.renderer && this.renderer.xr.isPresenting ? this.renderer.xr.getCamera() : this.camera;
+      if (!cam) return;
+      cam.updateMatrixWorld(true);
+      cam.getWorldPosition(this._vecA);
+      cam.getWorldDirection(this._vecB);
+      camX = this._vecA.x;
+      camZ = this._vecA.z;
+      this._vecB.y = 0;
+      if (this._vecB.lengthSq() > 0.0001) {
+        this._vecB.normalize();
+        yaw = Math.atan2(-this._vecB.x, -this._vecB.z);
+      }
+    }
+
+    if (resetTrim) {
+      this.matlessCalib.yawTrimRad = 0;
+      this.matlessCalib.nudgeX = 0;
+      this.matlessCalib.nudgeZ = 0;
+      this._saveMatlessCalib(this.matlessCalib.calibrated);
+    }
+
+    this.calibAnchor = { x: camX, z: camZ, yaw };
     this._applyAnchorAndNudge();
+    this._lastLobbySignature = '';
 
     if (announce) {
-      audioEngine.playClick();
-      this.voice.speak('Recentered.');
+      try {
+        audioEngine.playClick?.();
+      } catch {
+        // Ignore audio issues
+      }
+      this.voice.speak('Track straightened and recentered.');
     }
   }
 
@@ -2055,6 +2276,7 @@ export class CardioDashXRRunner {
 
   _raycastPanelFromRay(origin, direction) {
     if (!this.lobbyPanel || !this.lobbyPanel.mesh.visible || !this._raycaster) return null;
+    this.lobbyPanel.mesh.updateMatrixWorld(true);
     this._raycaster.set(origin, direction);
     const hits = this._raycaster.intersectObject(this.lobbyPanel.mesh, false);
     if (!hits || hits.length === 0 || !hits[0].uv) return null;
@@ -2071,10 +2293,12 @@ export class CardioDashXRRunner {
     return { point: hit.point, hitId: matchedId };
   }
 
-  _updateXrRayHover() {
+  _updateXrRayHover(dt = 0.016) {
     const panelVisible = Boolean(this.lobbyPanel && this.lobbyPanel.mesh.visible);
     if (!panelVisible) {
       this._hoveredHitId = null;
+      this._gazeHitId = null;
+      this._gazeDwell = { id: null, elapsed: 0, fired: false };
       if (this._pointerReticle) this._pointerReticle.visible = false;
       this._xrControllers.forEach(({ line }) => {
         if (line) line.visible = false;
@@ -2093,21 +2317,53 @@ export class CardioDashXRRunner {
       const dir = new this.THREE.Vector3(0, 0, -1).applyMatrix4(this._tempMatrix).normalize();
 
       const res = this._raycastPanelFromRay(origin, dir);
-      line.visible = dir.lengthSq() > 0.1;
-      if (res && !bestHit) {
+      const hasPose = ctrl.visible !== false && origin.lengthSq() > 0.0001;
+      line.visible = hasPose;
+      if (res && (!bestHit || (res.hitId && !bestHit.hitId))) {
         bestHit = res;
       }
     }
 
-    const nextHover = bestHit?.hitId || null;
+    // Head-gaze cursor fallback if no controller ray is hitting the panel
+    let gazeRes = null;
+    const cam = this.renderer && this.renderer.xr.isPresenting ? this.renderer.xr.getCamera() : this.camera;
+    if (cam) {
+      cam.updateMatrixWorld(true);
+      cam.getWorldPosition(this._vecA);
+      cam.getWorldDirection(this._vecB);
+      gazeRes = this._raycastPanelFromRay(this._vecA, this._vecB);
+    }
+
+    // Never allow passive head-gaze to hover, reticle-highlight, or dwell-activate the Exit button
+    const safeGazeHit = gazeRes?.hitId && gazeRes.hitId !== 'exit' ? gazeRes : null;
+    const activeHit = bestHit?.hitId ? bestHit : safeGazeHit || bestHit;
+    const nextHover = bestHit?.hitId ? bestHit.hitId : safeGazeHit?.hitId || null;
+    this._gazeHitId = safeGazeHit?.hitId || null;
+
     if (nextHover !== this._hoveredHitId) {
       this._hoveredHitId = nextHover;
       this._lastLobbySignature = '';
     }
+
+    // Hands-free head-gaze dwell activation (1.35s hold) — explicitly disabled for 'exit'
+    if (!bestHit?.hitId && safeGazeHit?.hitId) {
+      if (this._gazeDwell.id !== safeGazeHit.hitId) {
+        this._gazeDwell = { id: safeGazeHit.hitId, elapsed: 0, fired: false };
+      } else if (!this._gazeDwell.fired) {
+        this._gazeDwell.elapsed += dt;
+        if (this._gazeDwell.elapsed >= 1.35) {
+          this._gazeDwell.fired = true;
+          this._executeLobbyAction(safeGazeHit.hitId);
+        }
+      }
+    } else {
+      this._gazeDwell = { id: null, elapsed: 0, fired: false };
+    }
+
     if (this._pointerReticle) {
-      if (bestHit?.point) {
+      if (activeHit?.point) {
         this._pointerReticle.visible = true;
-        this._pointerReticle.position.copy(bestHit.point);
+        this._pointerReticle.position.copy(activeHit.point);
       } else {
         this._pointerReticle.visible = false;
       }
@@ -2116,6 +2372,7 @@ export class CardioDashXRRunner {
 
   _handlePreviewPointerMove(e) {
     if (!this.lobbyPanel || !this.lobbyPanel.mesh.visible || !this._raycaster || !this.renderer) return;
+    this.lobbyPanel.mesh.updateMatrixWorld(true);
     const rect = this.renderer.domElement.getBoundingClientRect();
     const ndcX = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     const ndcY = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -2148,8 +2405,31 @@ export class CardioDashXRRunner {
 
   _handleXrSelect(ev) {
     if (this.lobbyPanel && this.lobbyPanel.mesh.visible) {
-      let clickedId = this._hoveredHitId;
-      if (ev?.target && this._raycaster && this._tempMatrix) {
+      let directRayHit = null;
+      const rayMode = ev?.inputSource?.targetRayMode || 'tracked-pointer';
+
+      // 1. Authoritative targetRaySpace pose directly from the WebXR select event (supports controllers & hand pinch)
+      if (rayMode !== 'gaze' && ev?.frame && ev?.inputSource?.targetRaySpace && this.renderer?.xr?.isPresenting) {
+        try {
+          const refSpace = this.renderer.xr.getReferenceSpace();
+          const rayPose = refSpace ? ev.frame.getPose(ev.inputSource.targetRaySpace, refSpace) : null;
+          if (rayPose) {
+            const m = this._tempMatrix.fromArray(rayPose.transform.matrix);
+            const origin = new this.THREE.Vector3().setFromMatrixPosition(m);
+            const rot = new this.THREE.Matrix4().extractRotation(m);
+            const dir = new this.THREE.Vector3(0, 0, -1).applyMatrix4(rot).normalize();
+            const res = this._raycastPanelFromRay(origin, dir);
+            if (res?.hitId) {
+              directRayHit = res;
+            }
+          }
+        } catch {
+          // Fall through to controller/gaze checks
+        }
+      }
+
+      // 2. Active Three.js controller rays
+      if (!directRayHit && this._raycaster && this._tempMatrix) {
         for (const { ctrl } of this._xrControllers) {
           if (!ctrl) continue;
           ctrl.updateMatrixWorld(true);
@@ -2158,36 +2438,76 @@ export class CardioDashXRRunner {
           const dir = new this.THREE.Vector3(0, 0, -1).applyMatrix4(this._tempMatrix).normalize();
           const res = this._raycastPanelFromRay(origin, dir);
           if (res?.hitId) {
-            clickedId = res.hitId;
+            directRayHit = res;
             break;
           }
         }
       }
+
+      let clickedId = directRayHit?.hitId || null;
+
+      // Require looking toward Exit when triggering Exit via hand pinch / controller ray
+      if (clickedId === 'exit') {
+        const cam = this.renderer && this.renderer.xr.isPresenting ? this.renderer.xr.getCamera() : this.camera;
+        let lookingAtExit = true;
+        if (cam && directRayHit?.point) {
+          cam.updateMatrixWorld(true);
+          cam.getWorldPosition(this._vecA);
+          cam.getWorldDirection(this._vecB);
+          const toTarget = directRayHit.point.clone().sub(this._vecA).normalize();
+          lookingAtExit = this._vecB.dot(toTarget) >= 0.78;
+        }
+        if (!lookingAtExit) {
+          clickedId = null;
+        }
+      }
+
+      // 3. Non-exit fallback to hovered/gazed button (never trigger 'exit' from gaze fallback)
+      if (!clickedId) {
+        const fallbackId = this._hoveredHitId || this._gazeHitId;
+        if (fallbackId && fallbackId !== 'exit') {
+          clickedId = fallbackId;
+        }
+      }
+
       if (clickedId) {
         this._executeLobbyAction(clickedId);
-        return;
       }
+      return;
     }
 
     if (!this.state) return;
-    if (this.state.screen === 'ready') {
-      this._startFromLobby();
-    } else if (this.state.screen === 'ended') {
+    if (this.state.screen === 'ended') {
       this._resetAndStart();
     }
   }
 
   _executeLobbyAction(actionId) {
-    audioEngine.playClick();
+    try {
+      audioEngine.playClick?.();
+    } catch {
+      // Ignore audio errors
+    }
+
     if (actionId === 'start') {
       if (this.state?.screen === 'ended') {
         this._resetAndStart();
+      } else if (this.state?.screen === 'level_prompt') {
+        this._acceptNextLevel();
       } else if (this.paused) {
         this.paused = false;
         this._lastLobbySignature = '';
       } else {
         this._startFromLobby();
       }
+      return;
+    }
+    if (actionId === 'nextLevelYes') {
+      this._acceptNextLevel();
+      return;
+    }
+    if (actionId === 'nextLevelNo') {
+      this._declineNextLevel();
       return;
     }
     if (actionId === 'toggleMirror') {
@@ -2197,7 +2517,15 @@ export class CardioDashXRRunner {
       return;
     }
     if (actionId === 'recenter') {
-      this.recenterWorldToPlayer(true);
+      this.recenterWorldToPlayer(true, true);
+      return;
+    }
+    if (actionId === 'yaw-') {
+      this._applySoloNudge(0, 0, 0.0872665); // +5 deg counterclockwise (straighten left)
+      return;
+    }
+    if (actionId === 'yaw+') {
+      this._applySoloNudge(0, 0, -0.0872665); // -5 deg clockwise (straighten right)
       return;
     }
     if (actionId === 'exit') {
@@ -2241,7 +2569,7 @@ export class CardioDashXRRunner {
       this.matlessCalib = this._defaultMatlessCalib();
       this._saveMatlessCalib(false);
       this._applyMatlessLayout();
-      this.recenterWorldToPlayer(true);
+      this.recenterWorldToPlayer(true, true);
       this._lastLobbySignature = '';
     }
   }
@@ -2343,12 +2671,17 @@ export class CardioDashXRRunner {
     this._phoneWasLive = trackerLink.isPoseLive(1500);
     this._phoneFallbackAnnounced = false;
     this._lastLobbySignature = '';
+    this._nextTrainVariantIdx = 0;
 
     this.state = {
-      screen: 'ready', // 'ready' | 'countdown' | 'playing' | 'ended'
+      screen: 'ready', // 'ready' | 'countdown' | 'playing' | 'level_prompt' | 'ended'
+      level: 1,
+      highestLevelReached: 1,
+      completedLevel: 0,
+      phasesCompletedInLevel: 0,
+      elapsedSec: 0,
       countdownTimer: 3.0,
       lastCountdownInt: 4,
-      timeRemaining: this.settings.sessionDurationSec,
       score: 0,
       combo: 1,
       bestCombo: 1,
@@ -2363,7 +2696,6 @@ export class CardioDashXRRunner {
       waveNextType: 'train',
       setSpawnTimer: 0.5,
       setSpawnedCount: 0,
-      loopSpeedBonus: 1.0,
       recoverySlowTimer: 0,
 
       coinsSpawned: 0,
@@ -2403,17 +2735,19 @@ export class CardioDashXRRunner {
     this._startFromLobby();
   }
 
-  _startCountdown() {
+  _startCountdown(durationSec = 3.0, speakCue = true) {
     this.state.screen = 'countdown';
-    this.state.countdownTimer = 3.0;
-    this.state.lastCountdownInt = 4;
-    this.state.bannerMsg = 'GET READY!';
-    this.voice.speak('Get ready! 3, 2, 1, Go!');
+    this.state.countdownTimer = durationSec;
+    this.state.lastCountdownInt = Math.ceil(durationSec) + 1;
+    const lvlSpec = getXrLevelSpec(this.state.level);
+    this.state.bannerMsg = `LVL ${this.state.level} · ${lvlSpec.label.toUpperCase()}`;
+    if (speakCue) {
+      this.voice.speak('Get ready! 3, 2, 1, Go!');
+    }
   }
 
   _startGameplay() {
     this.state.screen = 'playing';
-    this.state.timeRemaining = this.settings.sessionDurationSec;
     this.audioBank.startMusic();
     this._enterPhase(this.settings.startPhase || 'cardioWave');
   }
@@ -2443,12 +2777,13 @@ export class CardioDashXRRunner {
       this._resetAndStart();
       return;
     }
+    if (this.state.screen === 'level_prompt') {
+      this._acceptNextLevel();
+      return;
+    }
     this.paused = false;
     if (this.state.screen !== 'playing') {
-      this.state.screen = 'playing';
-      this.state.timeRemaining = this.settings.sessionDurationSec;
-      this.audioBank.startMusic();
-      this._enterPhase(this.settings.startPhase || 'cardioWave');
+      this._startGameplay();
       return;
     }
     this._clearPhaseEntities();
@@ -2496,13 +2831,70 @@ export class CardioDashXRRunner {
 
   _advanceNextPhase() {
     const order = ['cardioWave', 'jumpingJacks', 'squatGates', 'turboLunges', 'stripedHurdles'];
-    const idx = order.indexOf(this.state.phaseId);
-    const nextIdx = (idx + 1) % order.length;
-    if (nextIdx === 0) {
-      this.state.loopSpeedBonus = Math.min(1.5, this.state.loopSpeedBonus + 0.05);
-      this.voice.speak('Next circuit! Awesome pace!');
+    const st = this.state;
+    st.phasesCompletedInLevel = (st.phasesCompletedInLevel || 0) + 1;
+    if (st.phasesCompletedInLevel >= order.length) {
+      this._completeCurrentLevel();
+      return;
     }
+    const idx = order.indexOf(st.phaseId);
+    const nextIdx = (idx + 1) % order.length;
     this._enterPhase(order[nextIdx]);
+  }
+
+  _completeCurrentLevel() {
+    if (!this.state) return;
+    this._clearPhaseEntities();
+    const st = this.state;
+    st.completedLevel = st.level;
+    st.screen = 'level_prompt';
+    this.paused = false;
+    this.settingsExpanded = false;
+    this._hoveredHitId = null;
+
+    this.audioBank.playTriumphFanfare();
+
+    const lvlWord = LEVEL_WORDS[st.level - 1] || String(st.level);
+    const nextLvl = Math.min(10, st.level + 1);
+    const nextWord = LEVEL_WORDS[nextLvl - 1] || String(nextLvl);
+
+    if (st.level >= 10) {
+      st.bannerMsg = 'ALL 10 LEVELS COMPLETED!';
+      this.voice.speak('Level ten completed! Amazing finish! Play another max speed round or finish?');
+    } else {
+      st.bannerMsg = `LEVEL ${st.level} COMPLETED!`;
+      this.voice.speak(`Level ${lvlWord} completed! Would you like to go to level ${nextWord}?`);
+    }
+
+    this._lastLobbySignature = '';
+    this._syncPanelVisibility();
+    this._redrawLobbyPanel(performance.now());
+  }
+
+  _acceptNextLevel() {
+    if (!this.state || this.state.screen !== 'level_prompt') return;
+    const st = this.state;
+    st.level = Math.min(10, st.level + 1);
+    st.highestLevelReached = Math.max(st.highestLevelReached || 1, st.level);
+    st.phasesCompletedInLevel = 0;
+
+    const lvlSpec = getXrLevelSpec(st.level);
+    const lvlWord = LEVEL_WORDS[st.level - 1] || String(st.level);
+    st.bannerMsg = `LEVEL ${st.level} · ${lvlSpec.label.toUpperCase()}`;
+
+    this.paused = false;
+    this.settingsExpanded = false;
+    this._hoveredHitId = null;
+    this._lastLobbySignature = '';
+
+    this.voice.speak(`Level ${lvlWord}! ${lvlSpec.label}. Speeding up!`);
+    this._startCountdown(2.5, false);
+    this._syncPanelVisibility();
+  }
+
+  _declineNextLevel() {
+    if (!this.state) return;
+    this._finishSession();
   }
 
   _resolveInputs(dt) {
@@ -2515,7 +2907,11 @@ export class CardioDashXRRunner {
     }
 
     const matW = this._getMatWidthM();
-    const headLocal = this._getLocalHeadPosition();
+    const rawHead = this._getLocalHeadPosition();
+    const safeHeadX = Number.isFinite(rawHead?.x) ? rawHead.x : 0;
+    const safeHeadY = Number.isFinite(rawHead?.y) ? rawHead.y : this.standingHeadY;
+    const safeHeadZ = Number.isFinite(rawHead?.z) ? rawHead.z : 0;
+
     const phoneConnected = trackerLink.isConnected();
     const phoneLive = trackerLink.isPoseLive(1500);
     if (phoneConnected || phoneLive) {
@@ -2539,12 +2935,12 @@ export class CardioDashXRRunner {
     if (phoneLive && !kbUsed) {
       this._phoneWasLive = true;
       const p = trackerLink.getLatestPose();
-      const lx = p.l[0];
-      const ly = p.l[1];
-      const rx = p.r[0];
-      const ry = p.r[1];
-      const headDropM = Math.max(0, this.standingHeadY - headLocal.y);
-      const headJumpM = Math.max(0, headLocal.y - this.standingHeadY);
+      const lx = Number.isFinite(p?.l?.[0]) ? p.l[0] : 0.42;
+      const ly = Number.isFinite(p?.l?.[1]) ? p.l[1] : 0.9;
+      const rx = Number.isFinite(p?.r?.[0]) ? p.r[0] : 0.58;
+      const ry = Number.isFinite(p?.r?.[1]) ? p.r[1] : 0.9;
+      const headDropM = Math.max(0, Math.min(1.5, this.standingHeadY - safeHeadY));
+      const headJumpM = Math.max(0, Math.min(1.2, safeHeadY - this.standingHeadY));
 
       return {
         phoneLive: true,
@@ -2558,27 +2954,29 @@ export class CardioDashXRRunner {
         bodyX_m: ((lx + rx) * 0.5 - 0.5) * matW,
         headDropM,
         headJumpM,
-        lKneeLift: p.lKneeLift || 0,
-        rKneeLift: p.rKneeLift || 0,
-        jumpLift: p.jumpLift || 0,
-        headZ_m: headLocal.z,
+        lKneeLift: Number.isFinite(p?.lKneeLift) ? p.lKneeLift : 0,
+        rKneeLift: Number.isFinite(p?.rKneeLift) ? p.rKneeLift : 0,
+        jumpLift: Number.isFinite(p?.jumpLift) ? p.jumpLift : 0,
+        headZ_m: safeHeadZ,
         armsUp: this._areXrHandsOrControllersRaisedOverhead(this.camera.position.y),
       };
     }
 
-    const previewOffsetX = this.sessionMode === 'preview' ? this._getLaneX(this.kbState.lane) : headLocal.x;
+    const previewOffsetX = this.sessionMode === 'preview' ? this._getLaneX(this.kbState.lane) : safeHeadX;
     const clampedBodyX = Math.max(-matW / 2, Math.min(matW / 2, previewOffsetX));
     const normX = clampedBodyX / matW + 0.5;
-    const strideZ = this.kbState.lungeTimer > 0 ? -0.58 : headLocal.z;
+    const strideZ = this.kbState.lungeTimer > 0 ? -0.58 : safeHeadZ;
 
     const effectiveDropM =
-      this.sessionMode === 'preview' ? this.kbState.squatHold : Math.max(0, this.standingHeadY - headLocal.y);
+      this.sessionMode === 'preview'
+        ? this.kbState.squatHold
+        : Math.max(0, Math.min(1.5, this.standingHeadY - safeHeadY));
     const effectiveJumpM =
       this.sessionMode === 'preview'
         ? this.kbState.jumpTimer > 0
           ? 0.16
           : 0
-        : Math.max(0, headLocal.y - this.standingHeadY);
+        : Math.max(0, Math.min(1.2, safeHeadY - this.standingHeadY));
 
     return {
       phoneLive: false,
@@ -2602,6 +3000,7 @@ export class CardioDashXRRunner {
 
   _pollXrGamepads() {
     if (!this.xrSession || !this.xrSession.inputSources || !this.state) return;
+    const panelVisible = Boolean(this.lobbyPanel && this.lobbyPanel.mesh.visible);
     for (const src of this.xrSession.inputSources) {
       const gp = src.gamepad;
       if (!gp) continue;
@@ -2615,7 +3014,24 @@ export class CardioDashXRRunner {
           this.paused = !this.paused;
           this._lastLobbySignature = '';
         } else if (justPressed(3)) {
-          this.recenterWorldToPlayer(true);
+          this.recenterWorldToPlayer(true, true);
+        }
+      } else if (this.state.screen === 'level_prompt') {
+        if (justPressed(4)) {
+          this._acceptNextLevel();
+        } else if (justPressed(5)) {
+          this._declineNextLevel();
+        } else if (justPressed(3)) {
+          this.recenterWorldToPlayer(true, true);
+        }
+      } else if (justPressed(3)) {
+        this.recenterWorldToPlayer(true, true);
+      }
+
+      if (panelVisible && gp.axes && gp.axes.length >= 3) {
+        const axisX = gp.axes[2] || 0;
+        if (Math.abs(axisX) > 0.28) {
+          this._applySoloNudge(0, 0, -axisX * 0.022);
         }
       }
 
@@ -2634,26 +3050,38 @@ export class CardioDashXRRunner {
   }
 
   _spawnTrainWarn(lane) {
-    const vIdx = Math.floor(Math.random() * TRAIN_SPECS.length);
+    const vIdx = this._nextTrainVariantIdx % TRAIN_SPECS.length;
+    this._nextTrainVariantIdx += 1;
     this.state.warnings.push({ lane, timer: 0.52, variantIndex: vIdx, isJackTrain: false });
     this.pools.warnBeacons[lane].visible = true;
+  }
+
+  _spawnCoin(lane, z, y = 0.35) {
+    const slot = this._acquirePoolSlot(this.pools.coins);
+    if (!slot || !this.state) return false;
+    this.state.coinsSpawned += 1;
+    slot.mesh.position.set(this._getLaneX(lane), y, z);
+    this.state.coins.push({ slot, lane, z, baseY: y, collected: false });
+    return true;
+  }
+
+  _spawnCoinRibbon(lane, startZ, count, spacing = 0.65, y = 0.35) {
+    for (let i = 0; i < count; i++) {
+      this._spawnCoin(lane, startZ - i * spacing, y);
+    }
   }
 
   _spawnCardioWaveTrainRow() {
     const trainLane = Math.floor(Math.random() * 3);
     const safeCandidates = [0, 1, 2].filter((l) => l !== trainLane);
-    const safeLane = safeCandidates[Math.floor(Math.random() * safeCandidates.length)];
+    const firstSafe = safeCandidates[Math.floor(Math.random() * safeCandidates.length)];
+    const otherSafe = safeCandidates.find((l) => l !== firstSafe) ?? firstSafe;
 
     this._spawnTrainWarn(trainLane);
 
-    for (let i = 0; i < 3; i++) {
-      const slot = this._acquirePoolSlot(this.pools.coins);
-      if (slot) {
-        this.state.coinsSpawned += 1;
-        slot.mesh.position.set(this._getLaneX(safeLane), 0.35, -RUNWAY_LEN_M - i * 0.75);
-        this.state.coins.push({ slot, lane: safeLane, z: -RUNWAY_LEN_M - i * 0.75, collected: false });
-      }
-    }
+    // Rich multi-track coin ribbons: first safe lane + zig-zag across into the second safe lane
+    this._spawnCoinRibbon(firstSafe, -RUNWAY_LEN_M + 0.55, 5, 0.62, 0.35);
+    this._spawnCoinRibbon(otherSafe, -RUNWAY_LEN_M - 0.85, 4, 0.62, 0.35);
 
     if (Math.random() < 0.4) {
       this.audioBank.playSfx('sfxTrainHorn', null);
@@ -2661,27 +3089,42 @@ export class CardioDashXRRunner {
   }
 
   _spawnJackBeat(repIndex, beat) {
-    const lanes = beat === 'A' ? [1] : [0, 2];
-    const coinLanes = beat === 'A' ? [0, 2] : [1];
     this.state.jackBeat = { repIndex, beat, z: -RUNWAY_LEN_M, cleared: false };
 
-    lanes.forEach((ln) => {
-      const slot = this._acquirePoolSlot(this.pools.trains);
-      if (slot) {
-        this.state.trainsSpawned += 1;
-        slot.mesh.position.set(this._getLaneX(ln), 0.002, -RUNWAY_LEN_M);
-        this.state.trains.push({ slot, lane: ln, z: -RUNWAY_LEN_M, resolved: false, isJackTrain: true });
+    if (beat === 'A') {
+      // Legs wide in both outside tracks [0, 2]: spawn a single-lane hurdle in the middle lane (1) instead of a train
+      const hSlot = this._acquirePoolSlot(this.pools.singleHurdles);
+      if (hSlot) {
+        this.state.hurdlesTotal += 1;
+        hSlot.mesh.position.set(this._getLaneX(1), 0.002, -RUNWAY_LEN_M);
+        this.state.hurdles.push({
+          slot: hSlot,
+          lane: 1,
+          z: -RUNWAY_LEN_M,
+          resolved: false,
+          isJackHurdle: true,
+        });
       }
-    });
-
-    coinLanes.forEach((ln) => {
-      const slot = this._acquirePoolSlot(this.pools.coins);
-      if (slot) {
-        this.state.coinsSpawned += 1;
-        slot.mesh.position.set(this._getLaneX(ln), 0.35, -RUNWAY_LEN_M + 0.6);
-        this.state.coins.push({ slot, lane: ln, z: -RUNWAY_LEN_M + 0.6, collected: false });
-      }
-    });
+      // Coins along both outside tracks
+      this._spawnCoinRibbon(0, -RUNWAY_LEN_M + 0.85, 3, 0.58, 0.35);
+      this._spawnCoinRibbon(2, -RUNWAY_LEN_M + 0.85, 3, 0.58, 0.35);
+    } else {
+      // Feet together in center track [1]: two trains pass on left and right tracks [0, 2]
+      [0, 2].forEach((ln) => {
+        const vIdx = this._nextTrainVariantIdx % TRAIN_SPECS.length;
+        this._nextTrainVariantIdx += 1;
+        const slot =
+          this._acquirePoolSlot(this.pools.trains.filter((t) => !t.inUse && t.variantIndex === vIdx)) ||
+          this._acquirePoolSlot(this.pools.trains);
+        if (slot) {
+          this.state.trainsSpawned += 1;
+          slot.mesh.position.set(this._getLaneX(ln), 0.002, -RUNWAY_LEN_M);
+          this.state.trains.push({ slot, lane: ln, z: -RUNWAY_LEN_M, resolved: false, isJackTrain: true });
+        }
+      });
+      // Rich coin trail down the center track
+      this._spawnCoinRibbon(1, -RUNWAY_LEN_M + 0.9, 4, 0.58, 0.35);
+    }
 
     this.voice.speak(beat === 'A' ? 'Straddle wide!' : 'Feet together!');
   }
@@ -2741,74 +3184,111 @@ export class CardioDashXRRunner {
     this.audioBank.playSfx('sfxBump', () => audioEngine.playBump());
   }
 
-  _frameLoop(nowMs) {
+  _frameLoop(nowMs, frame) {
     const dt = Math.min(0.05, Math.max(0.001, (nowMs - this._lastFrameMs) / 1000));
     this._lastFrameMs = nowMs;
 
-    // Auto-anchor runway straight ahead on local-floor once first valid XR camera frame arrives
-    if (this._pendingAutoAnchor && this.renderer && this.renderer.xr.isPresenting) {
-      const xrCam = this.renderer.xr.getCamera();
-      if (xrCam) {
-        xrCam.getWorldPosition(this._vecA);
-        if (this._vecA.lengthSq() > 0.0001) {
-          this.recenterWorldToPlayer(false);
-          if (this._vecA.y > 0.8 && this._vecA.y < 2.2 && !this.matlessCalib.calibrated) {
-            this.standingHeadY = this._vecA.y;
+    try {
+      // Auto-anchor runway straight ahead on local-floor once WebXR viewer pose settles
+      if (this._pendingAutoAnchor && this.renderer && this.renderer.xr.isPresenting) {
+        if (this._autoAnchorFramesLeft > 0) {
+          this._autoAnchorFramesLeft -= 1;
+        } else {
+          const refSpace = this.renderer.xr.getReferenceSpace();
+          const viewerPose = frame && refSpace ? frame.getViewerPose(refSpace) : null;
+          if (viewerPose) {
+            this.recenterWorldToPlayer(false, true, frame);
+            const headY = viewerPose.transform.position.y;
+            if (headY > 0.8 && headY < 2.2 && !this.matlessCalib.calibrated) {
+              this.standingHeadY = headY;
+            }
+            this._pendingAutoAnchor = false;
+          } else {
+            const xrCam = this.renderer.xr.getCamera();
+            if (xrCam) {
+              xrCam.updateMatrixWorld(true);
+              xrCam.getWorldPosition(this._vecA);
+              if (this._vecA.lengthSq() > 0.0001) {
+                this.recenterWorldToPlayer(false, true, null);
+                if (this._vecA.y > 0.8 && this._vecA.y < 2.2 && !this.matlessCalib.calibrated) {
+                  this.standingHeadY = this._vecA.y;
+                }
+                this._pendingAutoAnchor = false;
+              }
+            }
           }
-          this._pendingAutoAnchor = false;
         }
       }
-    }
 
-    const input = this._resolveInputs(dt);
-    this._pollXrGamepads();
+      const input = this._resolveInputs(dt);
+      this._pollXrGamepads();
 
-    this.leftFootRing.position.set(input.leftX_m, 0.015, input.leftZ_m);
-    this.rightFootRing.position.set(input.rightX_m, 0.015, input.rightZ_m);
+      this.leftFootRing.position.set(input.leftX_m, 0.015, input.leftZ_m);
+      this.rightFootRing.position.set(input.rightX_m, 0.015, input.rightZ_m);
 
-    for (const p of this.pools.particles) {
-      if (!p.active) continue;
-      p.life -= dt;
-      if (p.life <= 0) {
-        p.active = false;
-        p.mesh.visible = false;
-      } else {
-        p.mesh.position.x += p.vx * dt;
-        p.mesh.position.y += p.vy * dt;
-        p.mesh.position.z += p.vz * dt;
-        p.vy -= 2.4 * dt;
-        p.mat.opacity = p.life / p.maxLife;
+      for (const p of this.pools.particles) {
+        if (!p.active) continue;
+        p.life -= dt;
+        if (p.life <= 0) {
+          p.active = false;
+          p.mesh.visible = false;
+        } else {
+          p.mesh.position.x += p.vx * dt;
+          p.mesh.position.y += p.vy * dt;
+          p.mesh.position.z += p.vz * dt;
+          p.vy -= 2.4 * dt;
+          p.mat.opacity = p.life / p.maxLife;
+        }
+      }
+
+      if (!this.paused && this.state) {
+        this._updateState(dt, input, nowMs);
+      }
+
+      if (trackerLink.isConnected() && nowMs - this._lastStatsMs >= 500 && this.state) {
+        this._lastStatsMs = nowMs;
+        const mins = Math.floor(this.state.elapsedSec / 60);
+        const secs = Math.floor(this.state.elapsedSec % 60);
+        trackerLink.sendStats({
+          score: this.state.score,
+          level: this.state.level,
+          phase: `LV ${this.state.level} · ${this.state.bannerMsg}`,
+          rep: `SET ${Math.min(this.state.phasesCompletedInLevel + 1, 5)}/5`,
+          timer: `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`,
+          playing: this.state.screen === 'playing',
+          paused: this.paused,
+        });
+      }
+
+      this._syncPanelVisibility();
+      this._updateXrRayHover(dt);
+      this._redrawLobbyPanel(nowMs);
+      this._redrawHud(input);
+    } catch (err) {
+      if (nowMs - this._lastFrameErrorAt > 2000) {
+        this._lastFrameErrorAt = nowMs;
+        console.error('[CardioDashXR] Frame error caught (WebXR session preserved):', err);
       }
     }
 
-    if (!this.paused && this.state) {
-      this._updateState(dt, input, nowMs);
+    try {
+      this.renderer.render(this.scene, this.camera);
+    } catch (renderErr) {
+      if (nowMs - this._lastFrameErrorAt > 2000) {
+        this._lastFrameErrorAt = nowMs;
+        console.error('[CardioDashXR] Render error caught (WebXR session preserved):', renderErr);
+      }
     }
-
-    if (trackerLink.isConnected() && nowMs - this._lastStatsMs >= 500 && this.state) {
-      this._lastStatsMs = nowMs;
-      const mins = Math.floor(this.state.timeRemaining / 60);
-      const secs = Math.floor(this.state.timeRemaining % 60);
-      trackerLink.sendStats({
-        score: this.state.score,
-        phase: this.state.bannerMsg,
-        rep: `${Math.min(this.state.phaseRepIndex + 1, this.state.phaseRepTotal)}/${this.state.phaseRepTotal}`,
-        timer: `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`,
-        playing: this.state.screen === 'playing',
-        paused: this.paused,
-      });
-    }
-
-    this._syncPanelVisibility();
-    this._updateXrRayHover();
-    this._redrawLobbyPanel(nowMs);
-    this._redrawHud(input);
-    this.renderer.render(this.scene, this.camera);
   }
 
   _syncPanelVisibility() {
     if (!this.state || !this.lobbyPanel || !this.hudBoard) return;
-    const isLobbyActive = this.state.screen === 'ready' || this.state.screen === 'ended' || this.paused;
+    const isActivePlay = !this.paused && (this.state.screen === 'playing' || this.state.screen === 'countdown');
+    const isLobbyActive =
+      this.state.screen === 'ready' ||
+      this.state.screen === 'level_prompt' ||
+      this.state.screen === 'ended' ||
+      this.paused;
     this.lobbyPanel.mesh.visible = isLobbyActive;
     this.hudBoard.mesh.visible = this.state.screen === 'countdown' || this.state.screen === 'playing';
     if (this.state.screen === 'ended' && this.summaryBoard) {
@@ -2817,19 +3297,42 @@ export class CardioDashXRRunner {
     } else {
       this.lobbyPanel.mesh.position.set(0, 1.28, -1.55);
     }
+
+    const startBtn = this.root.querySelector('#xrStartOverlayBtn');
+    const panelBtn = this.root.querySelector('#xrOverlayPanelBtn');
+    const exitBtn = this.root.querySelector('#xrExitSessionBtn');
+    if (exitBtn) {
+      // Hide DOM overlay Exit button during active gameplay so squatting never accidentally targets it
+      exitBtn.hidden = isActivePlay;
+    }
+    if (startBtn && panelBtn) {
+      if (this.state.screen === 'level_prompt') {
+        startBtn.textContent = 'Yes · Next Lv';
+        panelBtn.textContent = 'No · Finish';
+      } else if (this.state.screen === 'ended') {
+        startBtn.textContent = 'Play Again';
+        panelBtn.textContent = this.lobbyView === 'qr' ? 'Mirror' : 'QR';
+      } else if (this.state.screen === 'playing' || this.state.screen === 'countdown') {
+        startBtn.textContent = this.paused ? 'Resume' : 'Pause';
+        panelBtn.textContent = this.paused ? 'Mirror' : 'Menu';
+      } else {
+        startBtn.textContent = 'Start';
+        panelBtn.textContent = this.lobbyView === 'qr' ? 'Mirror' : 'QR';
+      }
+    }
   }
 
   _redrawLobbyPanel(nowMs) {
     if (!this.lobbyPanel || !this.lobbyPanel.mesh.visible || !this.state) return;
 
     const snap = trackerLink.getStatusSnapshot();
-    const isMirrorLive = this.lobbyView === 'mirror' && !this.settingsExpanded;
+    const isMirrorLive = this.lobbyView === 'mirror' && !this.settingsExpanded && this.state.screen !== 'level_prompt';
     if (isMirrorLive && nowMs - this._lastMirrorRedrawMs > 45) {
       this._lastMirrorRedrawMs = nowMs;
       this._lastLobbySignature = '';
     }
 
-    const sig = `${this.state.screen}|${this.paused}|${this.lobbyView}|${this.settingsExpanded}|${this.assetsLoading}|${snap.roomCode}|${snap.connected}|${snap.rttMs}|${this._hoveredHitId}|${this.matlessCalib.widthFt}|${this.settings.speedMultiplier}|${this.settings.hurdleStyle}`;
+    const sig = `${this.state.screen}|${this.state.level}|${this.state.completedLevel}|${this.state.score}|${this.paused}|${this.lobbyView}|${this.settingsExpanded}|${this.assetsLoading}|${snap.roomCode}|${snap.connected}|${snap.rttMs}|${this._hoveredHitId}|${this.matlessCalib.widthFt}|${Math.round((this.matlessCalib.yawTrimRad || 0) * 100)}|${this.settings.speedMultiplier}|${this.settings.hurdleStyle}`;
     if (sig === this._lastLobbySignature) return;
     this._lastLobbySignature = sig;
 
@@ -2855,17 +3358,21 @@ export class CardioDashXRRunner {
     ctx.clearRect(0, 0, W, H);
     ctx.fillStyle = 'rgba(4, 8, 18, 0.94)';
     ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = '#00f5ff';
+    ctx.strokeStyle = this.state.screen === 'level_prompt' ? '#ffd500' : '#00f5ff';
     ctx.lineWidth = 6;
     ctx.strokeRect(4, 4, W - 8, H - 8);
 
     // Header strip
-    ctx.fillStyle = '#00f5ff';
+    ctx.fillStyle = this.state.screen === 'level_prompt' ? '#ffd500' : '#00f5ff';
     ctx.font = '700 34px Outfit, sans-serif';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.fillText(
-      this.paused ? 'PAUSED · NEON CARDIO DASH' : 'NEON CARDIO DASH · XR',
+      this.state.screen === 'level_prompt'
+        ? `LEVEL ${this.state.completedLevel} COMPLETED!`
+        : this.paused
+          ? `PAUSED · LVL ${this.state.level} NEON CARDIO DASH`
+          : 'NEON CARDIO DASH · XR',
       36,
       54
     );
@@ -2874,16 +3381,104 @@ export class CardioDashXRRunner {
       ctx.fillStyle = '#a8b4c8';
       ctx.font = '600 22px "JetBrains Mono", monospace';
       ctx.textAlign = 'right';
-      ctx.fillText('Loading 3D assets...', W - 120, 54);
+      ctx.fillText('Loading 3D assets...', W - 266, 54);
     }
 
-    // Top-right Settings Gear Icon (collapsed by default)
-    drawBtn('toggleSettings', W - 96, 22, 68, 62, '⚙', {
-      bg: this.settingsExpanded ? '#00f5ff' : '#0b1222',
-      border: '#00f5ff',
-      textColor: this.settingsExpanded ? '#000000' : '#00f5ff',
-      font: '700 34px Outfit, sans-serif',
-    });
+    // Place Exit high in the top-right header (out of downward squat gaze)
+    if (this.state.screen !== 'level_prompt') {
+      drawBtn('exit', W - 244, 22, 132, 62, 'Exit', {
+        bg: '#210a0d',
+        border: '#ff3131',
+        textColor: '#ff3131',
+        font: '700 26px Outfit, sans-serif',
+      });
+      drawBtn('toggleSettings', W - 96, 22, 68, 62, '⚙', {
+        bg: this.settingsExpanded ? '#00f5ff' : '#0b1222',
+        border: '#00f5ff',
+        textColor: this.settingsExpanded ? '#000000' : '#00f5ff',
+        font: '700 34px Outfit, sans-serif',
+      });
+    } else {
+      drawBtn('exit', W - 180, 22, 144, 62, 'Exit', {
+        bg: '#210a0d',
+        border: '#ff3131',
+        textColor: '#ff3131',
+        font: '700 26px Outfit, sans-serif',
+      });
+    }
+
+    if (this.state.screen === 'level_prompt') {
+      const currLvl = this.state.completedLevel || this.state.level;
+      const nextLvl = Math.min(10, currLvl + 1);
+      const currSpec = getXrLevelSpec(currLvl);
+      const nextSpec = getXrLevelSpec(nextLvl);
+
+      ctx.fillStyle = '#39ff14';
+      ctx.font = '700 54px Outfit, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        currLvl >= 10
+          ? 'ALL 10 LEVELS CONQUERED!'
+          : `LEVEL ${currLvl} · ${currSpec.label.toUpperCase()} CLEAR!`,
+        W / 2,
+        164
+      );
+
+      ctx.fillStyle = '#f5f8ff';
+      ctx.font = '700 36px Outfit, sans-serif';
+      ctx.fillText(
+        currLvl >= 10
+          ? 'Play another Max Speed level or finish your session?'
+          : `Go to Level ${nextLvl} (${nextSpec.label} · ${nextSpec.speedMult.toFixed(2)}x speed)?`,
+        W / 2,
+        244
+      );
+
+      ctx.fillStyle = '#00f5ff';
+      ctx.font = '600 28px "JetBrains Mono", monospace';
+      ctx.fillText(
+        `SCORE ${this.state.score.toLocaleString()}   ·   BEST COMBO x${this.state.bestCombo}`,
+        W / 2,
+        314
+      );
+
+      drawBtn('nextLevelYes', 88, 386, 466, 134, currLvl >= 10 ? 'YES · PLAY AGAIN' : `YES · LEVEL ${nextLvl}`, {
+        bg: '#0c2c16',
+        border: '#39ff14',
+        textColor: '#39ff14',
+        font: '700 40px Outfit, sans-serif',
+      });
+
+      drawBtn('nextLevelNo', 598, 386, 466, 134, 'NO · FINISH SESSION', {
+        bg: '#2b0d14',
+        border: '#ff3131',
+        textColor: '#ff5252',
+        font: '700 38px Outfit, sans-serif',
+      });
+
+      drawBtn('yaw-', 120, H - 118, 260, 78, '↺ Track Left', {
+        bg: '#091826',
+        border: '#00f5ff',
+        textColor: '#00f5ff',
+        font: '700 28px Outfit, sans-serif',
+      });
+      drawBtn('recenter', 426, H - 118, 300, 78, 'Recenter', {
+        bg: '#1c1606',
+        border: '#ffd500',
+        textColor: '#ffd500',
+        font: '700 28px Outfit, sans-serif',
+      });
+      drawBtn('yaw+', 772, H - 118, 260, 78, 'Track Right ↻', {
+        bg: '#091826',
+        border: '#00f5ff',
+        textColor: '#00f5ff',
+        font: '700 28px Outfit, sans-serif',
+      });
+
+      this.lobbyPanel.hitboxes = hitboxes;
+      tex.needsUpdate = true;
+      return;
+    }
 
     // Center Area
     if (this.settingsExpanded) {
@@ -2996,7 +3591,26 @@ export class CardioDashXRRunner {
       );
     }
 
-    // Main Compact 4-Button Bottom Row
+    // Track straightening nudge bar above bottom action buttons
+    const yawDeg = Math.round(((this.matlessCalib.yawTrimRad || 0) * 180) / Math.PI);
+    drawBtn('yaw-', 36, H - 206, 224, 64, '↺ Track Left', {
+      bg: '#091826',
+      border: '#00f5ff',
+      textColor: '#00f5ff',
+      font: '700 24px Outfit, sans-serif',
+    });
+    ctx.fillStyle = '#a8b4c8';
+    ctx.font = '600 22px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(`TRACK ALIGNMENT ${yawDeg >= 0 ? `+${yawDeg}` : yawDeg}° (or Left/Right Stick)`, W / 2, H - 174);
+    drawBtn('yaw+', W - 260, H - 206, 224, 64, 'Track Right ↻', {
+      bg: '#091826',
+      border: '#00f5ff',
+      textColor: '#00f5ff',
+      font: '700 24px Outfit, sans-serif',
+    });
+
+    // Main Compact 3-Button Bottom Row (Exit is safely in top header bar)
     const startLabel =
       this.state.screen === 'ended'
         ? 'Play Again'
@@ -3005,28 +3619,22 @@ export class CardioDashXRRunner {
           : 'Start Game';
     const mirrorLabel = this.lobbyView === 'qr' ? 'Phone Mirror' : 'Phone QR';
 
-    drawBtn('start', 36, H - 122, 264, 84, startLabel, {
+    drawBtn('start', 36, H - 122, 340, 84, startLabel, {
       bg: '#39ff14',
       border: '#39ff14',
       textColor: '#000000',
       font: '700 32px Outfit, sans-serif',
     });
-    drawBtn('toggleMirror', 320, H - 122, 286, 84, mirrorLabel, {
+    drawBtn('toggleMirror', 406, H - 122, 340, 84, mirrorLabel, {
       bg: '#091826',
       border: '#00f5ff',
       textColor: '#00f5ff',
       font: '700 30px Outfit, sans-serif',
     });
-    drawBtn('recenter', 626, H - 122, 240, 84, 'Recenter', {
+    drawBtn('recenter', 776, H - 122, 340, 84, 'Recenter', {
       bg: '#1c1606',
       border: '#ffd500',
       textColor: '#ffd500',
-      font: '700 30px Outfit, sans-serif',
-    });
-    drawBtn('exit', 886, H - 122, 230, 84, 'Exit', {
-      bg: '#210a0d',
-      border: '#ff3131',
-      textColor: '#ff3131',
       font: '700 30px Outfit, sans-serif',
     });
 
@@ -3054,7 +3662,7 @@ export class CardioDashXRRunner {
 
     if (st.screen !== 'playing') return;
 
-    st.timeRemaining = Math.max(0, st.timeRemaining - dt);
+    st.elapsedSec = (st.elapsedSec || 0) + dt;
     if (st.recoverySlowTimer > 0) st.recoverySlowTimer = Math.max(0, st.recoverySlowTimer - dt);
 
     if (st.prevX !== null) {
@@ -3063,7 +3671,8 @@ export class CardioDashXRRunner {
     }
     st.prevX = input.bodyX_m;
 
-    const pace = this.settings.speedMultiplier * st.loopSpeedBonus * (st.recoverySlowTimer > 0 ? 0.62 : 1);
+    const lvlSpec = getXrLevelSpec(st.level);
+    const pace = this.settings.speedMultiplier * lvlSpec.speedMult * (st.recoverySlowTimer > 0 ? 0.62 : 1);
     const trackSpeedM = 2.4 * pace;
     const trainSpeedM = 4.6 * pace;
     const hurdleSpeedM = 2.8 * pace;
@@ -3097,13 +3706,13 @@ export class CardioDashXRRunner {
       const c = st.coins[i];
       c.z += coinSpeedM * dt;
       c.slot.mesh.position.z = c.z;
-      c.slot.mesh.position.y = 0.35 + Math.sin(nowMs * 0.005 + i) * 0.05;
+      c.slot.mesh.position.y = (c.baseY ?? 0.35) + Math.sin(nowMs * 0.005 + i) * 0.05;
       c.slot.mesh.rotation.y += dt * 3.8;
 
       if (!c.collected && c.z >= -0.45 && c.z <= 0.35 && (leftLane === c.lane || rightLane === c.lane)) {
         c.collected = true;
         st.coinsCollected += 1;
-        this._addScore(25, this._getLaneX(c.lane), 0.4, 0, 0xffd500);
+        this._addScore(25, this._getLaneX(c.lane), (c.baseY ?? 0.35) + 0.08, 0, 0xffd500);
         this.audioBank.playSfx('sfxCoin', () => audioEngine.playCoin(st.combo - 1));
       }
 
@@ -3137,7 +3746,7 @@ export class CardioDashXRRunner {
     const isHighKnee = this.settings.hurdleStyle === 'high_knee';
     for (let i = st.hurdles.length - 1; i >= 0; i--) {
       const h = st.hurdles[i];
-      h.z += hurdleSpeedM * dt;
+      h.z += (h.isJackHurdle ? 3.4 * pace : hurdleSpeedM) * dt;
       h.slot.mesh.position.z = h.z;
 
       const isSingle = typeof h.lane === 'number';
@@ -3159,7 +3768,11 @@ export class CardioDashXRRunner {
       if (!h.resolved && h.z > 0.25) {
         h.resolved = true;
         if (st.phaseId === 'stripedHurdles') st.phaseRepIndex += 1;
-        if (inLane) this._handleBump(isSingle ? this._getLaneX(h.lane) : 0, 0);
+        if (inLane) {
+          this._handleBump(isSingle ? this._getLaneX(h.lane) : 0, 0);
+        } else if (h.isJackHurdle) {
+          st.hurdlesCleared += 1;
+        }
       }
 
       if (h.z > 1.2) {
@@ -3169,10 +3782,6 @@ export class CardioDashXRRunner {
     }
 
     this._updateActivePhase(dt, pace, hurdleSpeedM, input);
-
-    if (st.timeRemaining <= 0) {
-      this._finishSession();
-    }
   }
 
   _updateActivePhase(dt, pace, hurdleSpeedM, input) {
@@ -3202,6 +3811,13 @@ export class CardioDashXRRunner {
             st.hurdles.push({ slot, lane: hLane, z: -RUNWAY_LEN_M, resolved: false });
             this.voice.speak(this.settings.hurdleStyle === 'high_knee' ? 'High knees!' : 'Jump!');
           }
+          // Jump coins above the hurdle plus multi-track coin ribbons to hop between lanes
+          this._spawnCoin(hLane, -RUNWAY_LEN_M, 0.66);
+          this._spawnCoin(hLane, -RUNWAY_LEN_M - 0.55, 0.54);
+          const altLanes = [0, 1, 2].filter((l) => l !== hLane);
+          this._spawnCoinRibbon(altLanes[0], -RUNWAY_LEN_M + 0.5, 4, 0.62, 0.35);
+          this._spawnCoinRibbon(altLanes[1], -RUNWAY_LEN_M - 0.9, 3, 0.62, 0.35);
+
           st.waveNextType = 'train';
           st.waveSpawnTimer = Math.max(1.3, 1.8 / pace);
         } else {
@@ -3266,12 +3882,17 @@ export class CardioDashXRRunner {
         if (slot) {
           st.setSpawnedCount += 1;
           st.squatsTotal += 1;
-          const beamY = Math.max(1.05, Math.min(1.42, this.standingHeadY * 0.8));
+          const beamY = Math.max(1.12, Math.min(1.52, this.standingHeadY * 0.85));
           if (slot.laserBeam) slot.laserBeam.position.y = beamY;
-          if (slot.modelWrap) slot.modelWrap.scale.y = Math.max(0.75, Math.min(1.15, beamY / 1.25));
-          slot.banner.position.y = beamY + 0.44;
+          slot.banner.position.y = Math.max(2.65, beamY + 1.15);
           slot.mesh.position.set(0, 0.002, -RUNWAY_LEN_M);
           st.squatGates.push({ slot, z: -RUNWAY_LEN_M, peakDropM: 0, resolved: false });
+
+          // Alternating side/center coin ribbons leading into the squat gate
+          const coinLaneA = st.setSpawnedCount % 3;
+          const coinLaneB = (coinLaneA + 1) % 3;
+          this._spawnCoinRibbon(coinLaneA, -RUNWAY_LEN_M + 1.15, 3, 0.56, 0.35);
+          this._spawnCoinRibbon(coinLaneB, -RUNWAY_LEN_M - 0.65, 2, 0.56, 0.35);
         }
         st.setSpawnTimer = 2.9;
       }
@@ -3379,6 +4000,11 @@ export class CardioDashXRRunner {
           st.hurdlesTotal += 1;
           slot.mesh.position.set(0, 0.002, -RUNWAY_LEN_M);
           st.hurdles.push({ slot, lane: null, z: -RUNWAY_LEN_M, resolved: false });
+
+          // Jump-height arc coins across lanes over the hurdle + approach ribbon in varying lane
+          const leadLane = st.setSpawnedCount % 3;
+          this._spawnCoinRibbon(leadLane, -RUNWAY_LEN_M + 1.05, 2, 0.52, 0.35);
+          [0, 1, 2].forEach((ln) => this._spawnCoin(ln, -RUNWAY_LEN_M, 0.66));
         }
         st.setSpawnTimer = 2.7;
       }
@@ -3429,16 +4055,18 @@ export class CardioDashXRRunner {
     ctx.textAlign = 'center';
     ctx.fillText('SESSION COMPLETE', canvas.width / 2, 78);
 
+    const mins = Math.floor((st.elapsedSec || 0) / 60);
+    const secs = Math.floor((st.elapsedSec || 0) % 60);
     const rows = [
       ['TOTAL SCORE', st.score.toLocaleString()],
+      ['PEAK LEVEL', `LVL ${st.highestLevelReached || st.level}`],
       ['BEST COMBO', `x${st.bestCombo}`],
       ['JUMPING JACKS', `${st.jumpingJacksCompleted} / ${st.jumpingJacksTotal}`],
       ['SQUATS COMPLETED', `${st.squatsCompleted} / ${st.squatsTotal}`],
       ['AVG SQUAT DEPTH', `${avgCm} cm (${avgPct}%)`],
       ['TURBO LUNGES', `${st.lungesCompleted} / ${st.lungesTotal}`],
-      ['L / R LUNGE SYMMETRY', `${symPct}%`],
+      ['L / R SYMMETRY · TIME', `${symPct}% · ${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`],
       ['HURDLES CLEARED', `${st.hurdlesCleared} / ${st.hurdlesTotal}`],
-      ['LATERAL DISTANCE', `${st.lateralMeters.toFixed(1)} m`],
     ];
 
     ctx.font = '600 32px "JetBrains Mono", monospace';
@@ -3460,8 +4088,9 @@ export class CardioDashXRRunner {
   _redrawHud(input) {
     if (!this.hudBoard || !this.hudBoard.mesh.visible || !this.state) return;
     const st = this.state;
-    const mins = Math.floor(st.timeRemaining / 60);
-    const secs = Math.floor(st.timeRemaining % 60);
+    const lvlSpec = getXrLevelSpec(st.level);
+    const mins = Math.floor((st.elapsedSec || 0) / 60);
+    const secs = Math.floor((st.elapsedSec || 0) % 60);
     const timerTxt = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
     const phoneStatus = input.phoneLive
       ? `PHONE LIVE ${trackerLink.rttMs ?? '--'}ms`
@@ -3469,7 +4098,7 @@ export class CardioDashXRRunner {
         ? 'HEADSET FALLBACK'
         : 'SOLO HEADSET TRACKING';
 
-    const sig = `${st.screen}|${st.score}|${st.combo}|${timerTxt}|${st.bannerMsg}|${st.phaseRepIndex}|${phoneStatus}|${this.paused}`;
+    const sig = `${st.screen}|${st.level}|${st.phasesCompletedInLevel}|${st.score}|${st.combo}|${timerTxt}|${st.bannerMsg}|${st.phaseRepIndex}|${phoneStatus}|${this.paused}`;
     if (sig === this._lastHudSignature) return;
     this._lastHudSignature = sig;
 
@@ -3482,14 +4111,18 @@ export class CardioDashXRRunner {
     ctx.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
 
     ctx.textBaseline = 'middle';
-    ctx.font = '700 38px "JetBrains Mono", monospace';
+    ctx.font = '700 34px "JetBrains Mono", monospace';
     ctx.fillStyle = '#00f5ff';
     ctx.textAlign = 'left';
-    ctx.fillText(`SCORE ${st.score.toLocaleString()}  x${st.combo}`, 36, 56);
+    ctx.fillText(`SCORE ${st.score.toLocaleString()}  x${st.combo}`, 32, 54);
 
-    ctx.fillStyle = st.timeRemaining <= 10 ? '#ff3131' : '#39ff14';
+    ctx.fillStyle = '#ffd500';
+    ctx.textAlign = 'center';
+    ctx.fillText(`LVL ${st.level} · SET ${Math.min(st.phasesCompletedInLevel + 1, 5)}/5`, canvas.width / 2 + 120, 54);
+
+    ctx.fillStyle = '#39ff14';
     ctx.textAlign = 'right';
-    ctx.fillText(timerTxt, canvas.width - 36, 56);
+    ctx.fillText(timerTxt, canvas.width - 32, 54);
 
     const repSuffix =
       st.phaseId === 'cardioWave' || st.screen !== 'playing'
@@ -3502,7 +4135,7 @@ export class CardioDashXRRunner {
 
     ctx.font = '600 24px "JetBrains Mono", monospace';
     ctx.fillStyle = input.phoneLive ? '#39ff14' : '#a8b4c8';
-    ctx.fillText(phoneStatus, canvas.width / 2, 184);
+    ctx.fillText(`${lvlSpec.label.toUpperCase()} (${lvlSpec.speedMult.toFixed(2)}x) · ${phoneStatus}`, canvas.width / 2, 184);
 
     tex.needsUpdate = true;
   }
@@ -3519,11 +4152,7 @@ export class CardioDashXRRunner {
     this.kbState.lastActiveAt = performance.now();
 
     if (e.code === 'KeyR') {
-      this.recenterWorldToPlayer(true);
-      return;
-    }
-    if (e.code === 'KeyN') {
-      this._skipOrAdvancePhase();
+      this.recenterWorldToPlayer(true, true);
       return;
     }
     if (e.code === 'Escape') {
@@ -3531,6 +4160,24 @@ export class CardioDashXRRunner {
       return;
     }
     if (!this.state) return;
+
+    if (this.state.screen === 'level_prompt') {
+      if (e.code === 'Space' || e.code === 'Enter' || e.code === 'KeyY') {
+        e.preventDefault();
+        this._acceptNextLevel();
+        return;
+      }
+      if (e.code === 'KeyN') {
+        e.preventDefault();
+        this._declineNextLevel();
+        return;
+      }
+    }
+
+    if (e.code === 'KeyN') {
+      this._skipOrAdvancePhase();
+      return;
+    }
 
     if (this.state.screen === 'ready' && (e.code === 'Space' || e.code === 'Enter')) {
       e.preventDefault();

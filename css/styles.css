@@ -1554,6 +1554,35 @@ select:focus-visible {
   color: var(--neon-lime);
 }
 
+.xr-session-toast {
+  margin: 4px 0 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(0, 245, 255, 0.45);
+  background-color: rgba(6, 14, 28, 0.92);
+  color: var(--neon-cyan);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.xr-session-toast[hidden] {
+  display: none;
+}
+
+.xr-session-toast.is-external {
+  border-color: rgba(255, 213, 0, 0.65);
+  color: var(--neon-gold);
+}
+
+.xr-session-toast.is-app-exit {
+  border-color: rgba(57, 255, 20, 0.55);
+  color: var(--neon-lime);
+}
+
+.runner-ctrl-btn[hidden] {
+  display: none;
+}
+
 /* USDZ 3D Model Uploader */
 .xr-usdz-uploader-card {
   transition: border-color 160ms var(--ease-snappy);

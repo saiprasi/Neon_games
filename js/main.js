@@ -516,7 +516,7 @@ function renderXrHubPairingSkeleton() {
       const mod = await getTrackerLinkModule();
       await mod.trackerLink.refreshHeadsetHost();
     } catch (err) {
-      console.error('Failed to refresh PeerJS headset room:', err);
+      console.warn('Failed to refresh PeerJS headset room:', err);
       if (statusPill) {
         statusPill.textContent = `Error: ${err?.message || err?.type || 'PeerJS refresh failed'}`;
         statusPill.className = 'xr-hub-pill is-status is-error';
@@ -572,7 +572,7 @@ async function ensureXrHubPairingReady() {
     await mod.trackerLink.ensureHeadsetHostActive();
     updateXrHubPairingCardFromSnapshot(mod.trackerLink.getStatusSnapshot());
   } catch (err) {
-    console.error('Failed to initialize Hub PeerJS headset host:', err);
+    console.warn('Failed to initialize Hub PeerJS headset host:', err);
     const statusPill = dom.xrHubPairingCard.querySelector('#xrHubStatusPill');
     if (statusPill) {
       statusPill.textContent = `Error: ${err?.message || err?.type || 'PeerJS failed to open'}`;

@@ -172,6 +172,74 @@ export class AudioEngine {
     this._playTone({ freq: 659.25, type: 'triangle', startOffset: 0.11, duration: 0.28, gain: 0.24 });
   }
 
+  playClick() {
+    this._playTone({ freq: 720, endFreq: 980, type: 'triangle', duration: 0.055, gain: 0.16 });
+  }
+
+  playTriumphFanfare() {
+    const ctx = this._ready();
+    if (!ctx || !this.masterGain) return;
+
+    const now = ctx.currentTime + 0.02;
+    const dest = this.masterGain;
+
+    // Rising celebratory triumph melody: C5 -> E5 -> G5 -> C6 -> G5 -> C6
+    const melody = [
+      { freq: 523.25, start: 0.0, dur: 0.14, vol: 0.2 },
+      { freq: 659.25, start: 0.14, dur: 0.14, vol: 0.21 },
+      { freq: 783.99, start: 0.28, dur: 0.14, vol: 0.22 },
+      { freq: 1046.5, start: 0.42, dur: 0.24, vol: 0.25 },
+      { freq: 783.99, start: 0.68, dur: 0.13, vol: 0.19 },
+      { freq: 1046.5, start: 0.82, dur: 0.88, vol: 0.27 },
+    ];
+
+    melody.forEach((n) => {
+      const osc = ctx.createOscillator();
+      const sub = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const filter = ctx.createBiquadFilter();
+
+      osc.type = 'triangle';
+      sub.type = 'sawtooth';
+      osc.frequency.setValueAtTime(n.freq, now + n.start);
+      sub.frequency.setValueAtTime(n.freq * 0.5, now + n.start);
+
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(2600, now + n.start);
+
+      gain.gain.setValueAtTime(0.0001, now + n.start);
+      gain.gain.linearRampToValueAtTime(n.vol, now + n.start + 0.018);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
+
+      osc.connect(filter);
+      sub.connect(filter);
+      filter.connect(gain);
+      gain.connect(dest);
+
+      osc.start(now + n.start);
+      sub.start(now + n.start);
+      osc.stop(now + n.start + n.dur + 0.03);
+      sub.stop(now + n.start + n.dur + 0.03);
+    });
+
+    // Warm triumph chord sustain (C5 + E5 + G5)
+    [523.25, 659.25, 783.99].forEach((freq) => {
+      const pad = ctx.createOscillator();
+      const gain = ctx.createGain();
+      pad.type = 'sine';
+      pad.frequency.setValueAtTime(freq, now + 0.82);
+
+      gain.gain.setValueAtTime(0.0001, now + 0.82);
+      gain.gain.linearRampToValueAtTime(0.085, now + 0.92);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 1.75);
+
+      pad.connect(gain);
+      gain.connect(dest);
+      pad.start(now + 0.82);
+      pad.stop(now + 1.78);
+    });
+  }
+
   playSessionComplete() {
     const chord = [523.25, 659.25, 783.99, 987.77, 1046.5];
     chord.forEach((freq, idx) => {
